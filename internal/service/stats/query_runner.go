@@ -107,10 +107,10 @@ func queryQueueBusy() error {
 func effectiveStatsConfig() config.StatsConfig {
 	cfg := config.StatsSnapshot()
 	if cfg.MaxConcurrent <= 0 {
-		cfg.MaxConcurrent = 8
+		cfg.MaxConcurrent = 3
 	}
 	if cfg.MaxThreads <= 0 {
-		cfg.MaxThreads = 2
+		cfg.MaxThreads = 1
 	}
 	if cfg.MaxMemoryUsage <= 0 {
 		cfg.MaxMemoryUsage = 268435456
@@ -459,7 +459,7 @@ func convertValue(val any) any {
 // overwrites a smaller configured execution limit.
 func queryWithSettings(query string, cfg config.StatsConfig) string {
 	return strings.TrimSuffix(strings.TrimSpace(query), ";") + fmt.Sprintf(
-		" SETTINGS max_threads=%d, max_memory_usage=%d, max_bytes_before_external_group_by=%d, max_execution_time=%d",
-		cfg.MaxThreads, cfg.MaxMemoryUsage, cfg.MaxMemoryUsage/4, cfg.MaxExecutionTime,
+		" SETTINGS max_threads=%d, max_memory_usage=%d, max_bytes_before_external_group_by=%d, max_bytes_before_external_sort=%d, max_execution_time=%d",
+		cfg.MaxThreads, cfg.MaxMemoryUsage, cfg.MaxMemoryUsage/4, cfg.MaxMemoryUsage/4, cfg.MaxExecutionTime,
 	)
 }

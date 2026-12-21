@@ -57,7 +57,7 @@ func TestMain(m *testing.M) {
 // guard: writeBatch returns an error rather than panicking.
 func TestSessionWriteBufferWriteBatchReturnsErrorForNilRepo(t *testing.T) {
 	wb := NewWriteBuffer(context.Background(), 10, time.Minute)
-	err := wb.writeBatch([]*models.Sessions{{Sign: 1}})
+	err := wb.writeBatch([]*models.Sessions{{Sign: 1}}, "test-token")
 	if err == nil {
 		t.Fatal("expected error when sessions repository is not initialized, got nil")
 	}
@@ -138,51 +138,54 @@ func TestSessionWriteBufferSizeTriggerDrainsBuffer(t *testing.T) {
 	}
 }
 
-// TestSessionWriteBufferFindPendingReturnsLatestState verifies FindPending picks the
-// highest-version Sign=+1 row for the user/site, ignoring tombstones, other users and
-// rows older than notBefore (e.g. historical sessions passing through the buffer).
-func TestSessionWriteBufferFindPendingReturnsLatestState(t *testing.T) {
+func TestPendingCompactionAndInflight(t *testing.T) {
 	wb := NewWriteBuffer(context.Background(), 100, time.Minute)
 	now := time.Now()
-
-	wb.Add(&models.Sessions{Sign: 1, Version: 10, UserId: 1, SiteId: 1, Timestamp: now, Events: 1})
-	wb.Add(&models.Sessions{Sign: -1, Version: 10, UserId: 1, SiteId: 1, Timestamp: now, Events: 1})
-	wb.Add(&models.Sessions{Sign: 1, Version: 11, UserId: 1, SiteId: 1, Timestamp: now, Events: 2})
-	wb.Add(&models.Sessions{Sign: 1, Version: 99, UserId: 2, SiteId: 1, Timestamp: now, Events: 5})            // other user
-	wb.Add(&models.Sessions{Sign: 1, Version: 999, UserId: 1, SiteId: 1, Timestamp: now.Add(-48 * time.Hour)}) // historical
-
-	got := wb.FindPending(1, 1, now.Add(-time.Hour))
-	if got == nil || got.Version != 11 || got.Events != 2 {
-		t.Fatalf("expected pending row version=11 events=2, got %+v", got)
+	row := func(v uint64, sign int8) *models.Sessions {
+		return &models.Sessions{SiteId: 1, UserId: 9, SessionId: 8, Sign: sign, Version: v, Timestamp: now, Start: now}
 	}
-	if wb.FindPending(3, 1, now.Add(-time.Hour)) != nil {
-		t.Fatal("expected nil for unknown user")
+	if err := wb.Add(row(1, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := wb.AddMany(row(1, -1), row(2, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if len(wb.buffer) != 1 || wb.buffer[0].Version != 2 || wb.FindPendingAt(9, 2, now) != nil {
+		t.Fatal("bad initial compaction or site isolation")
+	}
+	batch := wb.buffer
+	wb.head++
+	wb.buffer = nil
+	if got := wb.FindPendingAt(9, 1, now); got == nil || got.Version != 2 {
+		t.Fatal("missing inflight state")
+	}
+	for v := uint64(2); v < 5; v++ {
+		if err := wb.AddMany(row(v, -1), row(v+1, 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wb.forgetBatch(batch)
+	if len(wb.buffer) != 2 || wb.buffer[0].Sign != -1 || wb.buffer[0].Version != 2 || wb.buffer[1].Version != 5 || batch[0].Version != 2 {
+		t.Fatal("lost cancellation or changed inflight state")
+	}
+	if got := wb.FindPendingAt(9, 1, now); got == nil || got.Version != 5 {
+		t.Fatal("newer state removed")
+	}
+	wb.forgetBatch(wb.buffer)
+	if len(wb.pending) != 0 {
+		t.Fatal("index leaked")
 	}
 }
 
-// TestSessionWriteBufferFindPendingSeesInflightBatch verifies rows taken out of the
-// buffer by a flush remain discoverable while the ClickHouse write is in progress.
-func TestSessionWriteBufferFindPendingSeesInflightBatch(t *testing.T) {
-	wb := NewWriteBuffer(context.Background(), 100, time.Minute)
-	now := time.Now()
-	wb.Add(&models.Sessions{Sign: 1, Version: 5, UserId: 9, SiteId: 1, Timestamp: now})
-
-	// Simulate flushAndWrite's first half: move buffer into an inflight batch.
-	wb.mu.Lock()
-	batch := wb.batchPool.Get().(*[]*models.Sessions)
-	*batch = append(*batch, wb.buffer...)
-	wb.buffer = wb.buffer[:0]
-	wb.inflight[batch] = struct{}{}
-	wb.mu.Unlock()
-
-	if got := wb.FindPending(9, 1, now.Add(-time.Hour)); got == nil || got.Version != 5 {
-		t.Fatalf("expected inflight row version=5, got %+v", got)
+func BenchmarkPendingMiss(b *testing.B) {
+	wb := NewWriteBuffer(context.Background(), 10000, time.Minute)
+	for i := range 5000 {
+		wb.Add(&models.Sessions{Sign: 1, UserId: uint64(i)})
 	}
-
-	wb.mu.Lock()
-	delete(wb.inflight, batch)
-	wb.mu.Unlock()
-	if wb.FindPending(9, 1, now.Add(-time.Hour)) != nil {
-		t.Fatal("expected nil after inflight batch completed")
+	now := time.Now()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		wb.FindPendingAt(9000, 1, now)
 	}
 }

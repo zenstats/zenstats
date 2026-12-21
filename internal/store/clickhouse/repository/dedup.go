@@ -18,7 +18,11 @@ func WithInsertDedupToken(ctx context.Context) context.Context {
 	if _, err := rand.Read(b); err != nil {
 		return ctx
 	}
+	return WithBatchToken(ctx, hex.EncodeToString(b))
+}
+
+func WithBatchToken(ctx context.Context, token string) context.Context {
 	return clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
-		"insert_deduplication_token": hex.EncodeToString(b),
+		"insert_deduplication_token": token,
 	}))
 }

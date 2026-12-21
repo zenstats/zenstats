@@ -21,6 +21,7 @@ import (
 	"github.com/zenstats/zenstats/internal/session"
 	"golang.org/x/net/publicsuffix"
 
+	"github.com/zenstats/zenstats/config"
 	"github.com/zenstats/zenstats/internal/store/clickhouse/models"
 	"github.com/zenstats/zenstats/internal/store/clickhouse/repository"
 	"github.com/zenstats/zenstats/internal/store/postgresql/ent"
@@ -67,7 +68,7 @@ func NewEventWork(q *generic.DynamicQueue[*model.EventRequest], batchSize int, h
 		shutdownCancel:      cancel,
 		pool:                pool.NewPool(),
 		uaparser:            uaparser.New(),
-		sessionManager:      session.NewSessionManager(ctx, batchSize),
+		sessionManager:      session.NewSessionManagerWithCacheSize(ctx, batchSize, config.Conf.SessionCacheSize),
 		siteService:         service.GetSiteService(),
 		historicalThreshold: historicalThreshold,
 		currentSalt:         loadOrCreateSalt(ctx),

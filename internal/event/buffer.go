@@ -2,7 +2,9 @@ package event
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
+	"github.com/zenstats/zenstats/config"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,7 @@ import (
 )
 
 type WriteBuffer struct {
+	spool         *repository.Spool[models.Events]
 	mu            sync.Mutex
 	wg            sync.WaitGroup
 	batchSize     int32
@@ -167,17 +170,28 @@ func (wb *WriteBuffer) flushAndWrite() {
 	wb.mu.Unlock()
 
 	started := time.Now()
-	err := wb.writeBatch(*batch)
+	token := rand.Text()
+	err := wb.writeBatch(*batch, token)
+	failureReason := "write_failed"
+	if err != nil {
+		if config.Conf.SpoolMaxBytes/2 <= 0 {
+			slog.Error("ClickHouse write failed", "table", "events", "dropped_count", n, "error", err)
+		} else if saveErr := wb.spool.Save(token, *batch); saveErr != nil {
+			wb.monitor.Count("events_spool_dropped", n)
+			slog.Error("ClickHouse write and recovery storage failed", "table", "events", "dropped_count", n, "error", err, "storage_error", saveErr)
+		} else {
+			failureReason = "spooled_for_retry"
+			wb.monitor.Count("events_spooled", n)
+			slog.Error("ClickHouse write failed; batch queued on disk", "table", "events", "rows", n, "error", err)
+		}
+	}
 	wb.monitor.FinishWrite("events", n, time.Since(started), err)
 	for _, event := range *batch {
 		if err != nil {
-			event.Collection.Finish("failed", "write_failed")
+			event.Collection.Finish("failed", failureReason)
 		} else {
 			event.Collection.Finish("persisted", "")
 		}
-	}
-	if err != nil {
-		slog.Error("failed to write event batch, events dropped", "error", err, "dropped_count", len(*batch))
 	}
 	clear(*batch)
 	*batch = (*batch)[:0]
@@ -185,6 +199,24 @@ func (wb *WriteBuffer) flushAndWrite() {
 }
 
 func (wb *WriteBuffer) Start() {
+	var err error
+	wb.spool, err = repository.OpenSpool[models.Events](config.Conf.DataPath, "events", config.Conf.SpoolMaxBytes/2)
+	if err != nil {
+		slog.Error("recovery storage unavailable", "table", "events", "error", err)
+	}
+	if wb.spool != nil {
+		wb.wg.Add(1)
+		go func() {
+			defer wb.wg.Done()
+			wb.spool.Run(wb.ctx, wb.shutdownChan, func(ctx context.Context, rows []*models.Events) error {
+				repo := repository.GetEventsRepository()
+				if repo == nil {
+					return fmt.Errorf("events repository not initialized")
+				}
+				return repo.BatchInsert(ctx, rows)
+			})
+		}()
+	}
 	wb.wg.Add(1)
 	go wb.flushWorker()
 }
@@ -223,7 +255,7 @@ func (wb *WriteBuffer) drain() {
 	}
 }
 
-func (wb *WriteBuffer) writeBatch(batch []*models.Events) error {
+func (wb *WriteBuffer) writeBatch(batch []*models.Events, token string) error {
 	repo := repository.GetEventsRepository()
 	if repo == nil {
 		return fmt.Errorf("events repository not initialized")
@@ -234,7 +266,7 @@ func (wb *WriteBuffer) writeBatch(batch []*models.Events) error {
 	backoff := []time.Duration{100 * time.Millisecond, 300 * time.Millisecond, 1 * time.Second, 3 * time.Second, 5 * time.Second}
 
 	// 一次批次生成一个去重 token，所有重试复用它，保证"已提交但超时后重试"不重复计数。
-	insertCtx := repository.WithInsertDedupToken(wb.ctx)
+	insertCtx := repository.WithBatchToken(wb.ctx, token)
 
 	startTime := time.Now()
 	for i := 0; i < retries; i++ {

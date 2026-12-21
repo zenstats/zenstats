@@ -49,6 +49,8 @@ type Config struct {
 
 	BaseURL           string `mapstructure:"base_url"`
 	PoolSize          int    `mapstructure:"pool_size"`
+	SessionCacheSize  int    `mapstructure:"session_cache_size"`
+	SpoolMaxBytes     int64  `mapstructure:"spool_max_bytes"`
 	LogLevel          string `mapstructure:"log_level"`
 	SecretKey         string `mapstructure:"secret_key"`
 	AppDebug          bool   `mapstructure:"app_debug"`
@@ -263,7 +265,7 @@ func bindAllPaths(v *viper.Viper) {
 		"clickhouse.events_ttl_days", "clickhouse.sessions_ttl_days",
 		"stats.max_concurrent", "stats.max_threads", "stats.max_memory_usage", "stats.max_execution_time",
 		"stats.query_timeout_seconds", "stats.cache_enabled", "stats.cache_ttl_seconds", "stats.cache_max_entries",
-		"base_url", "pool_size", "log_level", "app_debug", "data_path",
+		"base_url", "pool_size", "log_level", "app_debug", "data_path", "session_cache_size", "spool_max_bytes",
 		"maxmind_license_key", "geoip_mirror",
 		"heatmap.screenshot_url", "heatmap.screenshot_token",
 		"smtp.host", "smtp.port", "smtp.username", "smtp.password", "smtp.from",

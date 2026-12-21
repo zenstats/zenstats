@@ -2,7 +2,9 @@ package session
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
+	"github.com/zenstats/zenstats/config"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -14,7 +16,14 @@ import (
 	"github.com/zenstats/zenstats/internal/store/clickhouse/repository"
 )
 
+type visitorKey struct{ site, user uint64 }
+type pendingState struct {
+	row *models.Sessions
+	pos uint64
+}
+
 type WriteBuffer struct {
+	spool         *repository.Spool[models.Sessions]
 	mu            sync.Mutex
 	wg            sync.WaitGroup
 	batchSize     int
@@ -22,10 +31,9 @@ type WriteBuffer struct {
 	closed        int32 // atomic; Shutdown 置 1，阻止新的 flush goroutine 在 wg.Wait 后再 wg.Add
 
 	buffer []*models.Sessions
-	// inflight 记录已从 buffer 取出、正在写入 ClickHouse（含重试）但尚未确认落库的批次。
-	// FindPending 需要同时扫描 buffer 与 inflight，否则 flush 窗口内的行会"既不在内存也不在 CH"。
-	inflight map[*[]*models.Sessions]struct{}
-
+	// Positions before head are in flight: visible to readers, never mutable.
+	head     uint64
+	pending  map[visitorKey]map[uint64]pendingState
 	flushSem chan struct{} // 限制并发 flush goroutine 数量，防止下游阻塞时无界堆积
 
 	shutdownChan chan struct{}
@@ -51,7 +59,7 @@ func NewWriteBuffer(ctx context.Context, batchSize int, flushInterval time.Durat
 		flushInterval: flushInterval,
 		flushSem:      make(chan struct{}, maxConcurrentFlushes),
 		buffer:        make([]*models.Sessions, 0, batchSize),
-		inflight:      make(map[*[]*models.Sessions]struct{}),
+		pending:       make(map[visitorKey]map[uint64]pendingState),
 		shutdownChan:  make(chan struct{}),
 		ctx:           ctx,
 		cancel:        cancel,
@@ -80,8 +88,37 @@ func (wb *WriteBuffer) AddMany(sessions ...*models.Sessions) error {
 	if atomic.LoadInt32(&wb.closed) == 1 {
 		return fmt.Errorf("session buffer closed")
 	}
+	// (+v, -v, +v2) within the unsent queue is equivalent to (+v2).
+	// If +v is already in flight we must retain both -v and +v2.
+	if len(sessions) == 2 {
+		old, next := sessions[0], sessions[1]
+		key := visitorKey{old.SiteId, old.UserId}
+		states := wb.pending[key]
+		prev, ok := states[old.SessionId]
+		if ok && prev.pos >= wb.head && old.Sign == -1 && next.Sign == 1 &&
+			next.SiteId == old.SiteId && next.UserId == old.UserId && next.SessionId == old.SessionId &&
+			prev.row.Version == old.Version && next.Version > old.Version &&
+			prev.row.Start.Equal(old.Start) && next.Start.Equal(old.Start) {
+			wb.buffer[prev.pos-wb.head] = next
+			states[old.SessionId] = pendingState{next, prev.pos}
+			wb.monitor.Count("session_updates_coalesced", 1)
+			return nil
+		}
+	}
 	if len(wb.buffer)+len(sessions) > wb.maxBufferSize {
 		return fmt.Errorf("session buffer full")
+	}
+	for i, row := range sessions {
+		if row.Sign != 1 {
+			continue
+		}
+		key := visitorKey{row.SiteId, row.UserId}
+		if wb.pending[key] == nil {
+			wb.pending[key] = make(map[uint64]pendingState)
+		}
+		if prev, ok := wb.pending[key][row.SessionId]; !ok || prev.row.Version < row.Version {
+			wb.pending[key][row.SessionId] = pendingState{row, wb.head + uint64(len(wb.buffer)+i)}
+		}
 	}
 	wb.buffer = append(wb.buffer, sessions...)
 	wb.monitor.QueueRows("sessions", len(sessions))
@@ -121,76 +158,58 @@ func (wb *WriteBuffer) flushAndWrite() {
 	copy(wb.buffer, wb.buffer[n:])
 	clear(wb.buffer[len(wb.buffer)-n:])
 	wb.buffer = wb.buffer[:len(wb.buffer)-n]
-	wb.inflight[batch] = struct{}{}
+	wb.head += uint64(n)
 	wb.monitor.StartWrite("sessions", n)
 	wb.mu.Unlock()
 
 	started := time.Now()
-	err := wb.writeBatch(*batch)
-	wb.monitor.FinishWrite("sessions", n, time.Since(started), err)
+	token := rand.Text()
+	err := wb.writeBatch(*batch, token)
 	if err != nil {
-		slog.Error("failed to write session batch", "error", err)
+		if config.Conf.SpoolMaxBytes/2 <= 0 {
+			slog.Error("ClickHouse write failed", "table", "sessions", "dropped_count", n, "error", err)
+		} else if saveErr := wb.spool.Save(token, *batch); saveErr != nil {
+			wb.monitor.Count("sessions_spool_dropped", n)
+			slog.Error("ClickHouse write and recovery storage failed", "table", "sessions", "dropped_count", n, "error", err, "storage_error", saveErr)
+		} else {
+			wb.monitor.Count("sessions_spooled", n)
+			slog.Error("ClickHouse write failed; batch queued on disk", "table", "sessions", "rows", n, "error", err)
+		}
 	}
+	wb.monitor.FinishWrite("sessions", n, time.Since(started), err)
 
 	wb.mu.Lock()
-	delete(wb.inflight, batch)
+	wb.forgetBatch(*batch)
 	wb.mu.Unlock()
 	clear(*batch)
 	*batch = (*batch)[:0]
 	wb.batchPool.Put(batch)
 }
 
-// FindPending 在尚未确认落库的行（buffer + inflight 批次）中查找 userId/siteId 的最新状态行：
-// Sign=+1、timestamp 不早于 notBefore、version 最大者。返回的指针指向 buffer 内部对象，调用方不得修改。
-// 复杂度 O(pending rows)，仅在 session 缓存 miss 时调用。
-func (wb *WriteBuffer) FindPending(userId, siteId uint64, notBefore time.Time) *models.Sessions {
-	var best *models.Sessions
-	consider := func(s *models.Sessions) {
-		if s == nil || s.Sign != 1 || s.UserId != userId || s.SiteId != siteId || s.Timestamp.Before(notBefore) {
-			return
+// Called under mu. A newer version may already be queued or in flight.
+func (wb *WriteBuffer) forgetBatch(batch []*models.Sessions) {
+	for _, row := range batch {
+		if row.Sign != 1 {
+			continue
 		}
-		if best == nil || s.Version > best.Version {
-			best = s
-		}
-	}
-
-	wb.mu.Lock()
-	defer wb.mu.Unlock()
-	for _, s := range wb.buffer {
-		consider(s)
-	}
-	for batch := range wb.inflight {
-		for _, s := range *batch {
-			consider(s)
+		key := visitorKey{row.SiteId, row.UserId}
+		states := wb.pending[key]
+		if states[row.SessionId].row == row {
+			delete(states, row.SessionId)
+			if len(states) == 0 {
+				delete(wb.pending, key)
+			}
 		}
 	}
-	return best
 }
 
-// FindPendingAt finds the newest pending state whose activity window contains
-// the event. Stale versions must not make an expired session active again.
+// FindPendingAt returns immutable state, including batches being flushed.
 func (wb *WriteBuffer) FindPendingAt(userID, siteID uint64, timestamp time.Time) *models.Sessions {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
-	latest := make(map[uint64]*models.Sessions)
-	consider := func(s *models.Sessions) {
-		if s == nil || s.Sign != 1 || s.UserId != userID || s.SiteId != siteID {
-			return
-		}
-		if old := latest[s.SessionId]; old == nil || s.Version > old.Version {
-			latest[s.SessionId] = s
-		}
-	}
-	for _, s := range wb.buffer {
-		consider(s)
-	}
-	for batch := range wb.inflight {
-		for _, s := range *batch {
-			consider(s)
-		}
-	}
 	var best *models.Sessions
-	for _, s := range latest {
+	for _, state := range wb.pending[visitorKey{siteID, userID}] {
+		s := state.row
 		if sessionContainsEvent(s, timestamp) && (best == nil || s.Start.After(best.Start) || (s.Start.Equal(best.Start) && s.Version > best.Version)) {
 			best = s
 		}
@@ -199,6 +218,24 @@ func (wb *WriteBuffer) FindPendingAt(userID, siteID uint64, timestamp time.Time)
 }
 
 func (wb *WriteBuffer) Start() {
+	var err error
+	wb.spool, err = repository.OpenSpool[models.Sessions](config.Conf.DataPath, "sessions", config.Conf.SpoolMaxBytes/2)
+	if err != nil {
+		slog.Error("recovery storage unavailable", "table", "sessions", "error", err)
+	}
+	if wb.spool != nil {
+		wb.wg.Add(1)
+		go func() {
+			defer wb.wg.Done()
+			wb.spool.Run(wb.ctx, wb.shutdownChan, func(ctx context.Context, rows []*models.Sessions) error {
+				repo := repository.GetSessionsRepository()
+				if repo == nil {
+					return fmt.Errorf("sessions repository not initialized")
+				}
+				return repo.BatchInsert(ctx, rows)
+			})
+		}()
+	}
 	wb.wg.Add(1)
 	go wb.flushWorker()
 }
@@ -237,7 +274,7 @@ func (wb *WriteBuffer) drain() {
 	}
 }
 
-func (wb *WriteBuffer) writeBatch(batch []*models.Sessions) error {
+func (wb *WriteBuffer) writeBatch(batch []*models.Sessions, token string) error {
 	repo := repository.GetSessionsRepository()
 	if repo == nil {
 		return fmt.Errorf("sessions repository not initialized")
@@ -247,7 +284,7 @@ func (wb *WriteBuffer) writeBatch(batch []*models.Sessions) error {
 	var err error
 
 	// 一次批次生成一个去重 token，所有重试复用它，避免重试重复插入 ±1 会话行破坏 collapse 计数。
-	insertCtx := repository.WithInsertDedupToken(wb.ctx)
+	insertCtx := repository.WithBatchToken(wb.ctx, token)
 
 	for i := range retries {
 		attemptCtx, cancel := context.WithTimeout(insertCtx, 5*time.Second)

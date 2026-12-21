@@ -51,8 +51,7 @@ func (b *Balancer[T]) runWorker(ch <-chan balancerTask[T]) {
 // 一旦任务成功入队，Dispatch 会一直阻塞到 fn 执行完毕并返回其结果，不再设第二次超时。
 // 原因：fn（session 聚合）一定会在 worker 中执行并修改 session 状态（events+1 / pageviews+1
 // 并写入 writeBuffer）；若此处提前超时返回 error，调用方会认为事件处理失败而不写 events 表，
-// 造成 sessions 与 events 两张表计数不一致。fn 是有界工作（内存操作 + 最多一次带 2s 超时的
-// CH 点查），所以等待其完成是有限的，不会造成无界阻塞。
+// 造成 sessions 与 events 两张表计数不一致。fn 仅操作内存状态和写入缓冲区。
 func (b *Balancer[T]) Dispatch(userID uint64, fn func() (T, error), timeout time.Duration) (T, error) {
 	idx := userID % uint64(balancerSize)
 	res := make(chan balancerResult[T], 1)

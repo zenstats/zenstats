@@ -8,10 +8,49 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zenstats/zenstats/config"
 	"github.com/zenstats/zenstats/internal/ingestion"
 	"github.com/zenstats/zenstats/internal/store/clickhouse/models"
 	"github.com/zenstats/zenstats/internal/store/clickhouse/repository"
 )
+
+func TestEventSpoolOutcomes(t *testing.T) {
+	oldPath, oldLimit := config.Conf.DataPath, config.Conf.SpoolMaxBytes
+	defer func() { config.Conf.DataPath, config.Conf.SpoolMaxBytes = oldPath, oldLimit }()
+	for _, tc := range []struct {
+		name             string
+		limit            int64
+		reason           string
+		spooled, dropped uint64
+	}{
+		{"disabled", 1, "write_failed", 0, 0},
+		{"full", 2, "write_failed", 0, 1},
+		{"unavailable", 1 << 20, "write_failed", 0, 1},
+		{"queued", 1 << 20, "spooled_for_retry", 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config.Conf.DataPath, config.Conf.SpoolMaxBytes = t.TempDir(), tc.limit
+			if tc.name == "unavailable" {
+				config.Conf.DataPath += "/file"
+				if err := os.WriteFile(config.Conf.DataPath, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m := ingestion.NewMonitor()
+			wb := NewWriteBuffer(context.Background(), 2, time.Hour)
+			wb.monitor = m
+			var record *ingestion.Record
+			_ = m.Accept(1, func(r []*ingestion.Record) error { record = r[0]; return nil })
+			wb.Start()
+			wb.Add(&models.Events{Name: "pageview", Collection: record})
+			wb.Shutdown()
+			s := m.Snapshot()
+			if s.Counters["events_spooled"] != tc.spooled || s.Counters["events_spool_dropped"] != tc.dropped || len(s.Reasons) != 1 || s.Reasons[0].Reason != tc.reason {
+				t.Fatalf("counters=%v reasons=%v", s.Counters, s.Reasons)
+			}
+		})
+	}
+}
 
 func TestWriteBufferQualityAccountsForFullClosedAndFailedBatches(t *testing.T) {
 	m := ingestion.NewMonitor()
@@ -161,7 +200,7 @@ func TestWriteBufferDrainsOnSizeTrigger(t *testing.T) {
 // now returns nil safely.)
 func TestWriteBufferWriteBatchReturnsErrorForNilRepo(t *testing.T) {
 	wb := NewWriteBuffer(context.Background(), 10, time.Minute)
-	err := wb.writeBatch([]*models.Events{{Name: "test"}})
+	err := wb.writeBatch([]*models.Events{{Name: "test"}}, "test-token")
 	if err == nil {
 		t.Fatal("expected error when events repository is not initialized, got nil")
 	}

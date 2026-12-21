@@ -16,6 +16,8 @@ default: &default
     password: ""
     from: ""
   data_path: "./data"
+  session_cache_size: 200000
+  spool_max_bytes: 0
   maxmind_license_key: ""
   geoip_mirror: ""
   base_url: ""
@@ -23,8 +25,8 @@ default: &default
   rate_limit:
     auth_per_minute: 15 # <= 0 disables limiting
   stats:
-    max_concurrent: 8
-    max_threads: 2
+    max_concurrent: 3
+    max_threads: 1
     max_memory_usage: 268435456
     max_execution_time: 20
     query_timeout_seconds: 30
@@ -78,6 +80,7 @@ test:
 
 prod:
   <<: *default
+  spool_max_bytes: 1073741824
   pool_size: 100
   app_debug: false
   log_level: info

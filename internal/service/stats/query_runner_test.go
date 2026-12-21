@@ -171,7 +171,7 @@ func TestRunQuerySettingsAndTimeout(t *testing.T) {
 	config.Conf.Stats.CacheEnabled = false
 	config.Conf.Stats.QueryTimeoutSeconds = 1
 	conn := &runnerConn{query: func(ctx context.Context, sql string, _ []any) (driver.Rows, error) {
-		for _, setting := range []string{"max_threads=3", "max_memory_usage=134217728", "max_bytes_before_external_group_by=33554432", "max_execution_time=9"} {
+		for _, setting := range []string{"max_threads=3", "max_memory_usage=134217728", "max_bytes_before_external_group_by=33554432", "max_bytes_before_external_sort=33554432", "max_execution_time=9"} {
 			if !strings.Contains(sql, setting) {
 				t.Errorf("missing %s in %s", setting, sql)
 			}

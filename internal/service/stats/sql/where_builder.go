@@ -171,18 +171,18 @@ func (wb *WhereBuilder) addSessionMembership(table string, filter *types.Filter,
 	if err := sub.AddFilter(table, filter); err != nil {
 		return err
 	}
-	condition, params := sub.Build()
-	from := table
+	group := ""
 	if table == "sessions" {
-		from += " FINAL"
-		sub.AddCondition("sign = 1")
-		condition, params = sub.Build()
+		// A cancelled version and its negative copy match the same predicate.
+		// Keep both until aggregation, including for NOT IN and exit filters.
+		group = " GROUP BY user_id, session_id HAVING sum(sign) > 0"
 	}
+	condition, params := sub.Build()
 	op := "IN"
 	if negate {
 		op = "NOT IN"
 	}
-	wb.AddCondition(fmt.Sprintf("(user_id, session_id) %s (SELECT user_id, session_id FROM %s WHERE %s)", op, from, condition), params...)
+	wb.AddCondition(fmt.Sprintf("(user_id, session_id) %s (SELECT user_id, session_id FROM %s WHERE %s%s)", op, table, condition, group), params...)
 	return nil
 }
 

@@ -2,7 +2,6 @@ package sql
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -175,17 +174,14 @@ func TestStatsFiltersIntegration(t *testing.T) {
 			}
 		})
 	}
-	t.Run("session restore and inactivity", func(t *testing.T) {
-		repo := repository.GetSessionsRepository()
-		restored, err := repo.GetActiveSessionAt(ctx, 101, sid, base.Add(2*time.Minute), 30*time.Minute)
-		if err != nil || restored.Version != 2 || restored.ExitPage != "/checkout" {
-			t.Fatalf("restore=%+v err=%v", restored, err)
-		}
-		if _, err := repo.GetActiveSessionAt(ctx, 101, sid, base.Add(45*time.Minute), 30*time.Minute); !errors.Is(err, repository.ErrSessionNotFound) {
-			t.Fatalf("expired session restored: %v", err)
-		}
+	t.Run("memory-only session and inactivity", func(t *testing.T) {
 		sm := session.NewSessionManager(ctx, 1000)
 		defer sm.Shutdown()
+		// User 101 has an active session in ClickHouse, but none in this process.
+		got, err := sm.OnEvent(&models.Events{UserId: 101, SiteId: sid, Name: "engagement", Timestamp: base.Add(2 * time.Minute)})
+		if err != nil || got != nil {
+			t.Fatalf("cold cache restored a persisted session: %v, %v", got, err)
+		}
 		start := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
 		first, err := sm.OnEvent(&models.Events{UserId: 200, SiteId: sid, Name: "pageview", PathName: "/first", Timestamp: start})
 		if err != nil {
@@ -201,6 +197,79 @@ func TestStatsFiltersIntegration(t *testing.T) {
 		}
 	})
 
+	// Use a separate time range so the earlier fixture doesn't affect this comparison.
+	midnight := base.Truncate(24 * time.Hour).Add(-24 * time.Hour)
+	start := midnight.Add(-time.Minute)
+	old := &models.Sessions{SiteId: sid, UserId: 301, SessionId: 301, Version: 11, Sign: 1, Start: start, Timestamp: start, EntryPage: "/start", ExitPage: "/old", Events: 1}
+	removed := *old
+	// A reused session ID must not let this user's event join the other user's session.
+	removed.UserId = 302
+	removed.EntryPage, removed.ExitPage = "/removed", "/removed"
+	if err := repository.GetSessionsRepository().BatchInsert(ctx, []*models.Sessions{old, &removed}); err != nil {
+		t.Fatal(err)
+	}
+	cancelOld, cancelRemoved, current := *old, removed, *old
+	cancelOld.Sign, cancelRemoved.Sign = -1, -1
+	current.Version, current.Timestamp, current.Duration = 12, midnight.Add(time.Minute), 120
+	current.ExitPage, current.HostName, current.PageViews, current.Events = "/last", "current.example", 1, 2
+	if err := repository.GetSessionsRepository().BatchInsert(ctx, []*models.Sessions{&cancelOld, &cancelRemoved, &current}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.GetEventsRepository().BatchInsert(ctx, []*models.Events{
+		{SiteId: sid, UserId: 301, SessionId: 301, Timestamp: start, Name: "pageview", PathName: "/start"},
+		{SiteId: sid, UserId: 302, SessionId: 301, Timestamp: start, Name: "pageview", PathName: "/removed"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	checkVersions := func(t *testing.T) {
+		for _, tc := range []struct {
+			name, metric, dimension, condition string
+			filter                             *types.Filter
+			want                               uint64
+		}{
+			{"exact visitors", "visitors", "", "", nil, 1},
+			{"active minutes", "visitors", "time:minute", "", nil, 3},
+			{"signed visits", "visits", "", "", nil, 1},
+			{"cross-day duration", "visit_duration", "", "", nil, 120},
+			{"cancelled group", "visits", "visit:entry_page", "page = '/removed'", nil, 0},
+			{"cancelled filter", "pageviews", "", "", filter("is", "visit:entry_page", "/removed"), 0},
+			{"stale exit", "pageviews", "", "", filter("is", "visit:exit_page", "/old"), 0},
+			{"latest exit", "pageviews", "visit:exit_page", "exit_page = '/last'", nil, 1},
+			{"active exits", "pageviews", "visit:exit_page", "", nil, 1},
+			{"active sources", "pageviews", "visit:source", "", nil, 1},
+			{"event-only dimension", "pageviews", "visit:browser", "", nil, 2},
+			{"entry hostname", "pageviews", "visit:entry_page_hostname", "entry_page_hostname = 'current.example'", nil, 1},
+			{"session hostname", "visitors", "visit:entry_page_hostname", "entry_page_hostname = 'current.example'", nil, 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				q := &types.Query{SiteID: fmt.Sprint(sid), Timezone: "UTC", Metrics: []string{tc.metric}, Now: time.Now(), UTCTimeRange: types.TimeRange{Start: start, End: midnight.Add(2 * time.Minute)}}
+				if tc.dimension != "" {
+					q.Dimensions = []string{tc.dimension}
+				}
+				if tc.filter != nil {
+					q.Filters = []*types.Filter{tc.filter}
+				}
+				stmt, args, err := NewQueryBuilder().Build(q, &types.Site{ID: q.SiteID, Timezone: "UTC"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				sql := "SELECT toUInt64(sum(" + tc.metric + ")) FROM (" + stmt + ")"
+				if tc.condition != "" {
+					sql += " WHERE " + tc.condition
+				}
+				if tc.want == 0 && tc.dimension != "" {
+					// A zero-valued group still occupies a pagination slot.
+					sql = "SELECT count() FROM (" + stmt + ") WHERE " + tc.condition
+				}
+				var got uint64
+				if err := conn.QueryRow(ctx, sql, args...).Scan(&got); err != nil || got != tc.want {
+					t.Fatalf("got %d want %d err=%v\nSQL=%s", got, tc.want, err, sql)
+				}
+			})
+		}
+	}
+	t.Run("before merge", checkVersions)
 	// Re-reading after a real merge must preserve the selected latest state.
 	if err := conn.Exec(ctx, "SYSTEM START MERGES sessions"); err != nil {
 		t.Fatal(err)
@@ -208,6 +277,7 @@ func TestStatsFiltersIntegration(t *testing.T) {
 	if err := conn.Exec(ctx, "OPTIMIZE TABLE sessions FINAL"); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("after merge", checkVersions)
 	var count uint64
 	if err := conn.QueryRow(ctx, "SELECT count() FROM sessions FINAL WHERE site_id = ? AND exit_page = '/landing' AND sign = 1", sid).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("post-merge state count=%d err=%v", count, err)

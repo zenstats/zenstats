@@ -2,7 +2,6 @@ package session
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -11,28 +10,19 @@ import (
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/zenstats/zenstats/internal/store/clickhouse/models"
-	"github.com/zenstats/zenstats/internal/store/clickhouse/repository"
 )
 
 // DefaultSessionCacheSize 是 session LRU 缓存的默认容量（活跃 visitor 数上限）。
-// 原值 1000 过小：活跃访客超过 1000 时 session 被 LRU 淘汰，下一事件到来只能回读 ClickHouse，
-// 而此时 writeBuffer 中可能还有尚未 flush 的更新版本 → 读到旧行、再生成新行，
-// 产生永远无法 collapse 的重复 session。200k 个 *Sessions 约几十~两百 MB 内存，
-// 对单实例足够覆盖绝大多数站点的 30 分钟活跃访客数。
+// 已落库的会话不再回查，容量应覆盖 30 分钟内的活跃访客。
 const DefaultSessionCacheSize = 200_000
 
 // sessionCacheTTL 与业务上的 session 超时（30 分钟无活动）一致。
 const sessionCacheTTL = 30 * time.Minute
 
-// dbLookupTimeout 限制缓存 miss 时回读 ClickHouse 的耗时，
-// 避免 CH 慢查询拖住 balancer worker（同一 worker 上所有用户的事件都会被阻塞）。
-const dbLookupTimeout = 2 * time.Second
-
 type SessionManager struct {
 	machineID      uint64
 	balancer       *Balancer[*models.Sessions]
 	writeBuffer    *WriteBuffer
-	shutdownCtx    context.Context
 	shutdownCancel context.CancelFunc
 	versionCounter uint64 // 单调递增的版本号计数器
 
@@ -53,7 +43,6 @@ func NewSessionManagerWithCacheSize(ctx context.Context, batchSize int, cacheSiz
 	l := expirable.NewLRU[string, *models.Sessions](cacheSize, nil, sessionCacheTTL)
 
 	s := &SessionManager{
-		shutdownCtx:    ctx,
 		shutdownCancel: cancel,
 		balancer:       NewBalancer[*models.Sessions](),
 		cache:          l,
@@ -94,14 +83,9 @@ func (s *SessionManager) findSession(event *models.Events) *models.Sessions {
 }
 
 func (s *SessionManager) handleEvent(event *models.Events, findSession *models.Sessions) (*models.Sessions, error) {
-	// Cache expiry is an implementation detail; session membership is determined
-	// by event time even after a cache miss, restart, or out-of-order arrival.
+	// Only in-memory state can extend a session, including rows still being flushed.
 	if !sessionContainsEvent(findSession, event.Timestamp) {
-		loaded, err := s.loadSessionFromDB(event)
-		if err != nil && !errors.Is(err, repository.ErrSessionNotFound) {
-			return nil, err
-		}
-		findSession = loaded
+		findSession = s.writeBuffer.FindPendingAt(event.UserId, event.SiteId, event.Timestamp)
 	}
 	if findSession == nil {
 		if event.Name == "engagement" {
@@ -262,32 +246,6 @@ func (s *SessionManager) updateSessionCache(session *models.Sessions) *models.Se
 
 func (s *SessionManager) generateSessionCacheKey(userId, siteId uint64) string {
 	return fmt.Sprintf("session:%d:%d", userId, siteId)
-}
-
-// loadSessionFromDB 在缓存 miss 时恢复 session 的最新状态。
-//
-// 设计：先查 writeBuffer 中尚未落库（含正在写入 CH 途中）的行，再回读 ClickHouse。
-// 原因：session 的每次更新都是"tombstone(-1, 旧 version) + 新状态(+1, 新 version)"成对写入
-// writeBuffer，最多延迟 flushInterval（5s）+ 重试时间才到达 CH。如果缓存刚好在这段窗口内
-// 淘汰了该 session，直接读 CH 会拿到旧版本，再基于旧版本生成新行，导致：
-//   - 旧版本被 tombstone 两次（多出一条 -1 行），
-//   - 新旧两条 +1 状态行并存且永远无法 collapse。
-//
-// writeBuffer 中的行是"最新事实"，优先级高于 CH；只有 buffer 中没有该用户的行时才查 CH。
-// 同一 userId 的事件由 balancer 串行处理，因此不存在并发写同一 key 的竞态。
-func (s *SessionManager) loadSessionFromDB(event *models.Events) (*models.Sessions, error) {
-	if pending := s.writeBuffer.FindPendingAt(event.UserId, event.SiteId, event.Timestamp); pending != nil {
-		// 返回副本，避免调用方后续修改影响 buffer 中即将写入的行
-		return s.CopySession(pending), nil
-	}
-
-	repo := repository.GetSessionsRepository()
-	if repo == nil {
-		return nil, fmt.Errorf("sessions repository not initialized")
-	}
-	ctx, cancel := context.WithTimeout(s.shutdownCtx, dbLookupTimeout)
-	defer cancel()
-	return repo.GetActiveSessionAt(ctx, event.UserId, event.SiteId, event.Timestamp, sessionCacheTTL)
 }
 
 func (s *SessionManager) WriteSession(session *models.Sessions) error {

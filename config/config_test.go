@@ -74,7 +74,7 @@ func TestSecurityAndStatsConfig(t *testing.T) {
 	if Conf.TrustedProxies == nil || len(Conf.TrustedProxies) != 0 || Conf.RateLimit.AuthPerMinute != 15 || Conf.Clickhouse.EventsTTLDays != 730 || Conf.Clickhouse.SessionsTTLDays != 730 {
 		t.Fatalf("bad defaults: %+v", Conf)
 	}
-	expected := StatsConfig{MaxConcurrent: 8, MaxThreads: 2, MaxMemoryUsage: 268435456, MaxExecutionTime: 20, QueryTimeoutSeconds: 30, CacheEnabled: true, CacheTTLSeconds: 15, CacheMaxEntries: 1000}
+	expected := StatsConfig{MaxConcurrent: 3, MaxThreads: 1, MaxMemoryUsage: 268435456, MaxExecutionTime: 20, QueryTimeoutSeconds: 30, CacheEnabled: true, CacheTTLSeconds: 15, CacheMaxEntries: 1000}
 	if Conf.Stats != expected {
 		t.Fatalf("got %+v want %+v", Conf.Stats, expected)
 	}

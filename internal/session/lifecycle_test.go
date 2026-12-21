@@ -13,6 +13,50 @@ func testLifecycleManager() *SessionManager {
 	return &SessionManager{cache: expirable.NewLRU[string, *models.Sessions](10, nil, sessionCacheTTL), writeBuffer: NewWriteBuffer(context.Background(), 1000, time.Hour)}
 }
 
+func TestColdSessionUsesOnlyMemory(t *testing.T) {
+	sm := testLifecycleManager()
+	event := &models.Events{SiteId: 1, UserId: 2, Name: "engagement", Timestamp: time.Now()}
+	if got, err := sm.handleEvent(event, nil); err != nil || got != nil || sm.findSession(event) != nil {
+		t.Fatalf("engagement should not create a session: %v, %v", got, err)
+	}
+	event.Name = "pageview"
+	first, err := sm.handleEvent(event, nil)
+	if err != nil || first == nil || sm.findSession(event) != first {
+		t.Fatalf("cold pageview: %v, %v", first, err)
+	}
+	sm.cache.Purge()
+	event.Timestamp = event.Timestamp.Add(time.Minute)
+	next, err := sm.handleEvent(event, sm.findSession(event))
+	if err != nil || next == nil || next.SessionId != first.SessionId || next.PageViews != 2 {
+		t.Fatalf("pending state not reused: %v, %v", next, err)
+	}
+	event.Timestamp = event.Timestamp.Add(31 * time.Minute)
+	fresh, err := sm.handleEvent(event, sm.findSession(event))
+	if err != nil || fresh == nil || fresh.SessionId == first.SessionId {
+		t.Fatalf("expired session reused: %v, %v", fresh, err)
+	}
+}
+
+func TestEngagementCoalescesWithoutLosingDuration(t *testing.T) {
+	sm := testLifecycleManager()
+	start := time.Now()
+	e := &models.Events{SiteId: 1, UserId: 1, Name: "pageview", Timestamp: start}
+	for i, name := range []string{"pageview", "engagement", "engagement", "pageview", "engagement"} {
+		e.Name = name
+		e.Timestamp = start.Add(time.Duration(i) * time.Second)
+		if _, err := sm.handleEvent(e, sm.findSession(e)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sm.writeBuffer.buffer) != 1 {
+		t.Fatal("expected one consolidated row")
+	}
+	row := sm.writeBuffer.buffer[0]
+	if row.Sign != 1 || row.Duration != 4 || row.PageViews != 2 || row.Events != 2 || row.IsBounce != 0 {
+		t.Fatalf("bad consolidated session: %+v", row)
+	}
+}
+
 func TestSessionInactivityUsesEventTime(t *testing.T) {
 	start := time.Date(2026, 10, 21, 0, 0, 0, 0, time.UTC)
 	session := &models.Sessions{Start: start, Timestamp: start.Add(time.Minute)}

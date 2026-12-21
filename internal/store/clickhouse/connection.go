@@ -63,7 +63,7 @@ func GetConnection() driver.Conn {
 }
 
 // NewHeatmapConnection reserves a small pool for optional heatmap work so its
-// queries cannot exhaust connections used by events and session restoration.
+// queries cannot exhaust connections used by event and session writes.
 func NewHeatmapConnection() (driver.Conn, error) {
 	database, err := DatabaseName()
 	if err != nil {

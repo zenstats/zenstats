@@ -165,7 +165,7 @@ func (qb *QueryBuilder) buildEventsQuery(site *types.Site, eventQuery *types.Que
 		if err != nil {
 			return "", nil, err
 		}
-		sqlBuilder.WriteString(" JOIN (" + sessionSubquery + ") AS sq ON e.session_id = sq.session_id")
+		sqlBuilder.WriteString(" JOIN (" + sessionSubquery + ") AS sq ON e.session_id = sq.session_id AND e.user_id = sq.session_user_id")
 		// Session subquery params must come first since the subquery's ? placeholders appear first in SQL
 		params = append(subqParams, params...)
 	}
@@ -383,6 +383,43 @@ func (qb *QueryBuilder) addSpecialMetrics(sql string, site *types.Site, query *t
 	return sql
 }
 
+func isExitColumn(dim string) bool {
+	switch dim {
+	case "visit:exit_page", "visit:exit_page_hostname", "exit_page", "exit_page_hostname":
+		return true
+	}
+	return false
+}
+
+func filterNeedsFinal(f *types.Filter) bool {
+	if f == nil {
+		return false
+	}
+	if isExitColumn(f.Dimension) {
+		return true
+	}
+	for _, child := range f.SubFilters {
+		if filterNeedsFinal(child) {
+			return true
+		}
+	}
+	return false
+}
+
+// Signed sums cancel historical pairs; distinct visitors cannot subtract a
+// cancelled user. Fold those rows before aggregation or time-slot expansion.
+func sessionsQueryNeedsFinal(query *types.Query) bool {
+	if containsMetric(query.Metrics, "visitors") || containsMetric(query.Metrics, "conversions") {
+		return true
+	}
+	for _, dim := range query.Dimensions {
+		if isExitColumn(dim) {
+			return true
+		}
+	}
+	return isExitColumn(query.SessionPageColumn) || filterNeedsFinal(&types.Filter{SubFilters: query.Filters})
+}
+
 // buildSessionsQuery constructs the SQL for session-based metrics
 func (qb *QueryBuilder) buildSessionsQuery(site *types.Site, sessionsQuery *types.Query) (string, []any, error) {
 	if len(sessionsQuery.Metrics) == 0 {
@@ -412,7 +449,11 @@ func (qb *QueryBuilder) buildSessionsQuery(site *types.Site, sessionsQuery *type
 	} else {
 		sqlBuilder.WriteString(qb.selectSessionMetrics(sessionsQuery))
 	}
-	sqlBuilder.WriteString(" FROM sessions s FINAL")
+	sqlBuilder.WriteString(" FROM sessions s")
+	final := sessionsQueryNeedsFinal(sessionsQuery)
+	if final {
+		sqlBuilder.WriteString(" FINAL")
+	}
 	sqlBuilder.WriteString(qb.sampleClause(sessionsQuery))
 
 	if joinWithEvents {
@@ -420,7 +461,7 @@ func (qb *QueryBuilder) buildSessionsQuery(site *types.Site, sessionsQuery *type
 		if err != nil {
 			return "", nil, err
 		}
-		sqlBuilder.WriteString(" JOIN (" + eventSubquery + ") AS eq ON s.session_id = eq.session_id")
+		sqlBuilder.WriteString(" JOIN (" + eventSubquery + ") AS eq ON s.session_id = eq.session_id AND s.user_id = eq.event_user_id")
 		// Event subquery params must come first since the subquery's ? placeholders appear first in SQL
 		params = append(subqParams, params...)
 	}
@@ -438,6 +479,9 @@ func (qb *QueryBuilder) buildSessionsQuery(site *types.Site, sessionsQuery *type
 	}
 	if groupBy != "" {
 		sqlBuilder.WriteString(groupBy)
+		if !final {
+			sqlBuilder.WriteString(" HAVING sum(sign) > 0")
+		}
 	}
 
 	// Apply enterprise edition query hints
@@ -472,14 +516,18 @@ func (qb *QueryBuilder) buildSessionsSmearedQuery(site *types.Site, sessionsQuer
 	}
 	base.WriteString(" FROM (SELECT s.*, arrayJoin(")
 	base.WriteString(qb.sessionTimeSlotsExpr(sessionsQuery))
-	base.WriteString(") AS timestamp FROM sessions s FINAL")
+	base.WriteString(") AS timestamp FROM sessions s")
+	final := sessionsQueryNeedsFinal(sessionsQuery)
+	if final {
+		base.WriteString(" FINAL")
+	}
 	base.WriteString(qb.sampleClause(sessionsQuery))
 	if joinWithEvents {
 		eventSubquery, subqParams, err := qb.buildEventSubquery(sessionsQuery)
 		if err != nil {
 			return "", nil, err
 		}
-		base.WriteString(" JOIN (" + eventSubquery + ") AS eq ON s.session_id = eq.session_id")
+		base.WriteString(" JOIN (" + eventSubquery + ") AS eq ON s.session_id = eq.session_id AND s.user_id = eq.event_user_id")
 		// Event subquery params must come first since the subquery's ? placeholders appear first in SQL
 		params = append(subqParams, params...)
 	}
@@ -495,6 +543,9 @@ func (qb *QueryBuilder) buildSessionsSmearedQuery(site *types.Site, sessionsQuer
 	}
 	if groupBy != "" {
 		base.WriteString(groupBy)
+		if !final {
+			base.WriteString(" HAVING sum(sign) > 0")
+		}
 	}
 	return base.String(), params, nil
 }
@@ -524,6 +575,17 @@ func (qb *QueryBuilder) sessionTimeSlotsExpr(query *types.Query) string {
 	)
 }
 
+// Only these event dimensions require a lookup in sessions.
+var joinedSessionColumns = map[string]string{
+	"visit:entry_page":          "entry_page",
+	"visit:entry_page_hostname": "entry_page_hostname",
+	"visit:exit_page":           "exit_page",
+	"visit:exit_page_hostname":  "exit_page_hostname",
+	"visit:source":              "referrer_source",
+	"visit:medium":              "referrer_medium",
+	"visit:referrer":            "referrer",
+}
+
 // buildSessionSubquery creates a subquery for session joins in event queries.
 // Includes session-only dimension columns (entry_page, exit_page, etc.) so the
 // outer event query can GROUP BY them.
@@ -534,37 +596,40 @@ func (qb *QueryBuilder) buildSessionSubquery(query *types.Query) (string, []any,
 	whereClause, params := whereBuilder.Build()
 
 	// Collect session-only dimension columns needed by the outer query.
-	// Use any() since these are session-level attributes and not in GROUP BY.
+	// Only mutable projections need the surviving version. For stable columns
+	// the sign balance can be checked in the existing per-session grouping.
+	final := false
 	var extraCols []string
-	sessionDimensions := map[string]string{
-		"visit:entry_page":          "entry_page",
-		"visit:entry_page_hostname": "entry_page_hostname",
-		"visit:exit_page":           "exit_page",
-		"visit:exit_page_hostname":  "exit_page_hostname",
-		// Source/medium/referrer live in sessions, exposed to events JOIN via subquery
-		"visit:source":   "referrer_source",
-		"visit:medium":   "referrer_medium",
-		"visit:referrer": "referrer",
-	}
 	for _, dim := range query.Dimensions {
-		if col, ok := sessionDimensions[dim]; ok {
-			extraCols = append(extraCols, fmt.Sprintf("any(%s) as %s", col, col))
+		if col, ok := joinedSessionColumns[dim]; ok {
+			if isExitColumn(col) || col == "entry_page" || col == "entry_page_hostname" {
+				final = true
+				field := col
+				if col == "entry_page_hostname" || col == "exit_page_hostname" {
+					field = "hostname"
+				}
+				extraCols = append(extraCols, fmt.Sprintf("argMax(%s, version) as %s", field, col))
+			} else {
+				extraCols = append(extraCols, fmt.Sprintf("any(%s) as %s", col, col))
+			}
 			if dim == "visit:source" {
 				extraCols = append(extraCols, "any(utm_source) as utm_source")
 			}
 		}
 	}
 
-	selectClause := "session_id"
+	selectClause := "session_id, user_id AS session_user_id"
 	if len(extraCols) > 0 {
 		selectClause += ", " + strings.Join(extraCols, ", ")
 	}
 
-	sql := fmt.Sprintf(
-		"SELECT %s FROM sessions FINAL WHERE %s AND sign = 1 GROUP BY session_id",
-		selectClause,
-		whereClause,
-	)
+	from, having := "sessions", " HAVING sum(sign) > 0"
+	if final {
+		from, having = "sessions FINAL", ""
+		whereClause += " AND sign = 1"
+	}
+	sql := fmt.Sprintf("SELECT %s FROM %s WHERE %s GROUP BY user_id, session_id%s",
+		selectClause, from, whereClause, having)
 	return sql, params, nil
 }
 
@@ -580,7 +645,7 @@ func (qb *QueryBuilder) buildEventSubquery(query *types.Query) (string, []any, e
 	whereClause += qb.derivedNameFilter(query)
 
 	// Build SELECT clause: always include session_id, plus any event dimension columns
-	selectCols := []string{"session_id"}
+	selectCols := []string{"session_id", "user_id AS event_user_id"}
 	for _, dim := range query.Dimensions {
 		if isEventDimension(dim) {
 			column := qb.DimensionToColumn(dim, "events", "select", query.UserID)
@@ -802,7 +867,7 @@ func (qb *QueryBuilder) shortName(dimension string) string {
 func (qb *QueryBuilder) eventsJoinSessions(query *types.Query) bool {
 	// Check if any dimension requires session data
 	for _, dim := range query.Dimensions {
-		if strings.HasPrefix(dim, "visit:") {
+		if _, ok := joinedSessionColumns[dim]; ok {
 			return true
 		}
 	}
@@ -1067,6 +1132,12 @@ func (qb *QueryBuilder) DimensionToColumn(dimension, tableType, purpose string, 
 	case "visit:exit_page":
 		return maybePrefix("exit_page", tableType)
 	case "visit:exit_page_hostname":
+		if tableType == "sessions" {
+			if purpose == "select" {
+				return "hostname as exit_page_hostname"
+			}
+			return "hostname"
+		}
 		return maybePrefix("exit_page_hostname", tableType)
 	case "time:minute":
 		if purpose == "group" {
