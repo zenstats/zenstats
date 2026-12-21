@@ -107,6 +107,25 @@ func TestStatsFiltersIntegration(t *testing.T) {
 	filter := func(op, dim string, values ...any) *types.Filter {
 		return &types.Filter{Operator: op, Dimension: dim, Values: values}
 	}
+	t.Run("source mixed metrics", func(t *testing.T) {
+		q := &types.Query{
+			SiteID: fmt.Sprint(site.ID), Timezone: "UTC", Now: time.Now(),
+			Dimensions: []string{"visit:source"}, Metrics: []string{"visitors", "pageviews", "bounce_rate"},
+			OrderBy:      []*types.OrderBy{{Dimension: "visit:source", Direction: "asc"}},
+			UTCTimeRange: types.TimeRange{Start: base.Add(-time.Minute), End: base.Add(5 * time.Minute)},
+		}
+		statement, args, err := NewQueryBuilder().Build(q, &types.Site{ID: q.SiteID, Timezone: "UTC"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var visitors uint64
+		if err := conn.QueryRow(ctx, "SELECT visitors FROM ("+statement+") WHERE referrer_source = 'Google'", args...).Scan(&visitors); err != nil {
+			t.Fatal(err)
+		}
+		if visitors != 1 {
+			t.Fatalf("Google visitors: %d, want 1", visitors)
+		}
+	})
 	mixed := &types.Filter{Operator: "or", SubFilters: []*types.Filter{filter("is", "event:name", "signup"), filter("is", "visit:entry_page", "/other")}}
 	cases := []struct {
 		name, metric string

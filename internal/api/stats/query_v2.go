@@ -2,13 +2,11 @@ package stats
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	querystats "github.com/zenstats/zenstats/internal/service/stats"
 	"github.com/zenstats/zenstats/pkg/response"
 )
 
@@ -80,19 +78,18 @@ func (s *StatsHandle) QueryV2() gin.HandlerFunc {
 			period = "p30"
 		}
 
-		// 非 custom/realtime 且未传 date 时默认今天（与 v1 行为一致）
-		if period != "custom" && period != "realtime" && req.Date == "" {
-			req.Date = time.Now().Format("2006-01-02")
-		}
+		req.Date = statsDate(period, req.Date, time.Now())
 
-		// Serialize filters back to string for existing pipeline
 		filtersStr := ""
 		if len(req.Filters) > 0 && string(req.Filters) != "null" {
 			filtersStr = string(req.Filters)
+			if req.Filters[0] == '"' {
+				if err := json.Unmarshal(req.Filters, &filtersStr); err != nil {
+					response.Error(c, http.StatusBadRequest, err)
+					return
+				}
+			}
 		}
-
-		// Parse order_by into sort string for service layer
-		orderByStr := buildOrderByString(req.OrderBy)
 
 		limit := req.Limit
 		if limit <= 0 {
@@ -100,45 +97,14 @@ func (s *StatsHandle) QueryV2() gin.HandlerFunc {
 		}
 
 		metricsStr := strings.Join(req.Metrics, ",")
-		// 多维细分由 req.Dimensions（全部维度）驱动，SQL 会对所有维度 SELECT + GROUP BY，
-		// 结果保留各维度列。dimensionsStr 仅为兼容旧签名传入首个维度，不再限制维度数量。
-		dimensionsStr := ""
-		if len(req.Dimensions) > 0 {
-			dimensionsStr = req.Dimensions[0]
-		}
-
 		result, err := s.statsService.QueryV2(c, siteID, period, req.From, req.To, req.Date,
-			metricsStr, dimensionsStr, filtersStr, orderByStr, limit, req.Offset, req.Dimensions, req.SampleThreshold,
+			metricsStr, filtersStr, req.OrderBy, limit, req.Offset, req.Dimensions, req.SampleThreshold,
 			req.Compare, req.CompareFrom, req.CompareTo)
 		if err != nil {
-			var validationErr *querystats.ValidationError
-			if isValidationError(err, &validationErr) {
-				response.Error(c, validationErr.StatusCode, err)
-				return
-			}
-			response.Error(c, http.StatusInternalServerError, err)
+			respondQueryError(c, err)
 			return
 		}
 
 		response.Success(c, result)
 	}
-}
-
-func buildOrderByString(orderBy [][]string) string {
-	if len(orderBy) == 0 {
-		return ""
-	}
-	parts := make([]string, 0, len(orderBy))
-	for _, ob := range orderBy {
-		if len(ob) >= 2 {
-			parts = append(parts, ob[0]+":"+ob[1])
-		} else if len(ob) == 1 {
-			parts = append(parts, ob[0]+":desc")
-		}
-	}
-	return strings.Join(parts, ",")
-}
-
-func isValidationError(err error, target **querystats.ValidationError) bool {
-	return errors.As(err, target)
 }

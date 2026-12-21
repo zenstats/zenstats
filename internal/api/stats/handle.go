@@ -48,11 +48,7 @@ func (s *StatsHandle) validate(c *gin.Context) (*types.StatsRequest, error) {
 	if req.Period == "custom" && (req.From == "" || req.To == "") {
 		return nil, fmt.Errorf("start_date and end_date must be provided")
 	}
-	if req.Period == "yesterday" && req.Date == "" {
-		req.Date = time.Now().AddDate(0, 0, -1).Format("2006-01-02")
-	} else if req.Period != "custom" && req.Period != "realtime" && req.Date == "" {
-		req.Date = time.Now().Format("2006-01-02")
-	}
+	req.Date = statsDate(req.Period, req.Date, time.Now())
 
 	if req.Date != "" && !s.dateIsValid(req.Date) {
 		return nil, fmt.Errorf("date format must be valid")
@@ -64,6 +60,16 @@ func (s *StatsHandle) validate(c *gin.Context) (*types.StatsRequest, error) {
 		return nil, fmt.Errorf("to date format must be valid")
 	}
 	return &req, nil
+}
+
+func statsDate(period, date string, now time.Time) string {
+	if date != "" || period == "custom" || period == "realtime" {
+		return date
+	}
+	if period == "yesterday" {
+		now = now.AddDate(0, 0, -1)
+	}
+	return now.Format(time.DateOnly)
 }
 
 // GetAggregate 获取聚合统计指标。

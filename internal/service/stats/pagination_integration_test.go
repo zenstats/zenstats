@@ -70,6 +70,9 @@ func TestRegionPaginationIntegration(t *testing.T) {
 					t.Fatalf("UV/order changed: %+v", result.Data)
 				}
 				for _, row := range result.Data {
+					if row["filter_value"] == nil || row["name"] != row["filter_value"] {
+						t.Fatalf("missing drill-down ID for test alias: %+v", row)
+					}
 					if _, exists := row["__zenstats_total_rows"]; exists {
 						t.Fatal("internal metadata exposed")
 					}

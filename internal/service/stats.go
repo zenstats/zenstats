@@ -323,7 +323,7 @@ func mergeComparisonTimeSeries(primary, comparison []stats.TimeSeriesPoint, metr
 
 // QueryV2 POST /api/v2/query 通用查询，支持多维度、排序、offset 分页。
 func (s *StatsService) QueryV2(ctx *gin.Context, siteID int64, period, from, to, date,
-	metricsStr, dimensionStr, filtersStr, orderByStr string,
+	metricsStr, filtersStr string, sortFields [][]string,
 	limit, offset int, allDimensions []string, sampleThreshold int64,
 	compare, compareFrom, compareTo string) (any, error) {
 
@@ -346,8 +346,10 @@ func (s *StatsService) QueryV2(ctx *gin.Context, siteID int64, period, from, to,
 
 	metricsList := parseMetricsWithDefault(metricsStr, []string{"visitors"})
 
-	// 解析 order_by 字符串 "metric:direction,..."
-	orderBy := parseOrderByString(orderByStr, metricsList)
+	orderBy, err := parseOrderBy(sortFields, metricsList)
+	if err != nil {
+		return nil, err
+	}
 
 	// 无维度：聚合查询
 	if len(allDimensions) == 0 {
@@ -647,24 +649,25 @@ func toFloatValue(v any) float64 {
 	}
 }
 
-func parseOrderByString(raw string, metrics []string) []*types.OrderBy {
-	if raw == "" {
-		if len(metrics) > 0 {
-			return []*types.OrderBy{{Dimension: metrics[0], Direction: "desc"}}
-		}
-		return nil
+func parseOrderBy(fields [][]string, metrics []string) ([]*types.OrderBy, error) {
+	if len(fields) == 0 && len(metrics) > 0 {
+		return []*types.OrderBy{{Dimension: metrics[0], Direction: "desc"}}, nil
 	}
-	parts := strings.Split(raw, ",")
-	result := make([]*types.OrderBy, 0, len(parts))
-	for _, p := range parts {
-		kv := strings.SplitN(p, ":", 2)
+	result := make([]*types.OrderBy, 0, len(fields))
+	for _, field := range fields {
+		if len(field) < 1 || len(field) > 2 || field[0] == "" {
+			return nil, &stats.ValidationError{StatusCode: 400, Message: "invalid order_by field"}
+		}
 		dir := "desc"
-		if len(kv) == 2 {
-			dir = kv[1]
+		if len(field) == 2 {
+			dir = strings.ToLower(strings.TrimSpace(field[1]))
+			if dir != "asc" && dir != "desc" {
+				return nil, &stats.ValidationError{StatusCode: 400, Message: "order_by direction must be asc or desc"}
+			}
 		}
-		result = append(result, &types.OrderBy{Dimension: kv[0], Direction: dir})
+		result = append(result, &types.OrderBy{Dimension: field[0], Direction: dir})
 	}
-	return result
+	return result, nil
 }
 
 // GetCurrentVisitors 获取实时在线访客数
@@ -704,7 +707,11 @@ func parseMetricsWithDefault(metricsStr string, defaults []string) []string {
 }
 
 func parseRequestFilters(raw string) ([]*types.Filter, error) {
-	return types.ParseRawFiltersJSON(raw)
+	filters, err := types.ParseRawFiltersJSON(raw)
+	if err != nil {
+		return nil, &stats.ValidationError{StatusCode: 400, Message: "invalid filters: " + err.Error()}
+	}
+	return filters, nil
 }
 
 // getQueryService 创建并返回查询服务instance.

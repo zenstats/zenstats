@@ -394,8 +394,6 @@ func (wb *WhereBuilder) dbFieldName(name string) (string, error) {
 		return "hostname", nil
 	case "visit:source":
 		return "referrer_source", nil
-	case "visit:medium":
-		return "referrer_medium", nil
 	case "visit:referrer":
 		return "referrer", nil
 	case "visit:entry_page":

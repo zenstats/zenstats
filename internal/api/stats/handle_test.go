@@ -9,6 +9,16 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestStatsDateUsesYesterdayUnlessExplicit(t *testing.T) {
+	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	if got := statsDate("yesterday", "", now); got != "2025-12-31" {
+		t.Fatalf("yesterday: %q", got)
+	}
+	if got := statsDate("yesterday", "2025-12-01", now); got != "2025-12-01" {
+		t.Fatalf("explicit date changed: %q", got)
+	}
+}
+
 func newStatsValidateContext(rawQuery string) *gin.Context {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()

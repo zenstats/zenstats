@@ -136,13 +136,13 @@ func validateFilters(site *types.Site, filters []*types.Filter) error {
 	for _, f := range filters {
 
 		if len(f.SubFilters) == 0 && f.Dimension == "" {
-			return errors.New("filter dimension cannot be empty")
+			return &ValidationError{StatusCode: 400, Message: "filter dimension cannot be empty"}
 		}
 		if len(f.SubFilters) == 0 && !validOperators[f.Operator] {
-			return errors.New("invalid filter operator: " + f.Operator)
+			return &ValidationError{StatusCode: 400, Message: "invalid filter operator: " + f.Operator}
 		}
 		if len(f.SubFilters) == 0 && len(f.Values) == 0 {
-			return errors.New("filter values cannot be empty")
+			return &ValidationError{StatusCode: 400, Message: "filter values cannot be empty"}
 		}
 		if len(f.SubFilters) == 0 && !isValidDimension(f.Dimension) {
 			return &ValidationError{
@@ -339,7 +339,6 @@ func isValidDimension(dimension string) bool {
 		"event:region":              true,
 		"event:city":                true,
 		"visit:source":              true,
-		"visit:medium":              true,
 		"visit:referrer":            true,
 		"visit:channel":             true, // 获客渠道（采集时计算，存于 channel 列）
 		// Plausible 规范的 UTM 维度名（数据与 event:utm_* 同列）

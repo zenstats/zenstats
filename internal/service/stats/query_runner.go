@@ -256,7 +256,7 @@ func (qr *QueryRunner) processResults(rows driver.Rows, dimensions []string, bui
 	}
 
 	// 准备结果容器
-	var results []map[string]any
+	results := make([]map[string]any, 0)
 	totalRows := 0
 
 	// 列类型在所有行中不变：提前取一次并预计算每列的 kind，避免在行循环内
@@ -361,7 +361,7 @@ func (qr *QueryRunner) processResults(rows driver.Rows, dimensions []string, bui
 
 	visibleColumns := make([]string, 0, len(newColumns))
 	for _, col := range newColumns {
-		if col != sql.TotalRowsColumn {
+		if col != sql.TotalRowsColumn && col != "filter_value" {
 			visibleColumns = append(visibleColumns, col)
 		}
 	}

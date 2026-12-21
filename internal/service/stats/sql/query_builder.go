@@ -226,7 +226,9 @@ func (qb *QueryBuilder) selectEventMetrics(query *types.Query) string {
 		}
 	}
 
-	// 合并维度和指标
+	if key := geoFilterKey(query); key != "" {
+		dimensions = append(dimensions, key+" AS filter_value")
+	}
 	selectParts := append(dimensions, metrics...)
 	return strings.Join(selectParts, ", ")
 }
@@ -256,7 +258,9 @@ func (qb *QueryBuilder) selectSessionMetrics(query *types.Query) string {
 		}
 	}
 
-	// 合并维度和指标
+	if key := geoFilterKey(query); key != "" {
+		dimensions = append(dimensions, key+" AS filter_value")
+	}
 	metrics = append(dimensions, metrics...)
 
 	return strings.Join(metrics, ", ")
@@ -318,6 +322,23 @@ func (qb *QueryBuilder) getMetricSQLForTable(metric, tableType string, samplingE
 	return AvailableMetrics.GetMetricSQL(metric, samplingEnabled)
 }
 
+// Single-dimension rows display translated names, but drill-down must use
+// stable IDs. Group by both to keep cities with the same name separate.
+func geoFilterKey(query *types.Query) string {
+	if len(query.Dimensions) != 1 {
+		return ""
+	}
+	switch query.Dimensions[0] {
+	case "visit:country":
+		return "country_code"
+	case "visit:region":
+		return "continent_geoname_id"
+	case "visit:city":
+		return "city_geoname_id"
+	}
+	return ""
+}
+
 // buildGroupBy generates the GROUP BY clause based on dimensions
 func (qb *QueryBuilder) buildGroupBy(tableType string, query *types.Query) string {
 	if len(query.Dimensions) == 0 {
@@ -338,6 +359,9 @@ func (qb *QueryBuilder) buildGroupBy(tableType string, query *types.Query) strin
 		}
 	}
 
+	if key := geoFilterKey(query); key != "" {
+		groups = append(groups, key)
+	}
 	if len(groups) == 0 {
 		return ""
 	}
@@ -582,7 +606,6 @@ var joinedSessionColumns = map[string]string{
 	"visit:exit_page":           "exit_page",
 	"visit:exit_page_hostname":  "exit_page_hostname",
 	"visit:source":              "referrer_source",
-	"visit:medium":              "referrer_medium",
 	"visit:referrer":            "referrer",
 }
 
@@ -790,6 +813,9 @@ func (qb *QueryBuilder) buildGroupByJoin(query *types.Query) string {
 }
 
 func (qb *QueryBuilder) buildJoinCondition(leftAlias, rightAlias string, query *types.Query) string {
+	if geoFilterKey(query) != "" {
+		return leftAlias + ".filter_value = " + rightAlias + ".filter_value"
+	}
 	if len(query.Dimensions) == 0 {
 		return "1=1"
 	}
@@ -803,6 +829,9 @@ func (qb *QueryBuilder) buildJoinCondition(leftAlias, rightAlias string, query *
 
 func (qb *QueryBuilder) buildMultiJoinSelectClause(aliases []string, queries []*types.Query) string {
 	fields := []string{}
+	if geoFilterKey(queries[0]) != "" {
+		fields = append(fields, aliases[0]+".filter_value AS filter_value")
+	}
 	seen := map[string]bool{}
 	for i, query := range queries {
 		alias := aliases[i]
@@ -853,8 +882,8 @@ func (qb *QueryBuilder) isOrderableField(field string, query *types.Query) bool 
 }
 
 func (qb *QueryBuilder) shortName(dimension string) string {
-	if dimension == "event:page" || dimension == "visit:page" || dimension == "visit:entry_page" {
-		return "page"
+	if dimension == "visit:source" || dimension == "event:page" || dimension == "visit:page" || dimension == "visit:entry_page" {
+		return qb.DimensionAlias(dimension)
 	}
 	parts := strings.Split(dimension, ":")
 	if len(parts) > 1 {
@@ -931,8 +960,6 @@ func (qb *QueryBuilder) DimensionAlias(dimension string) string {
 		return "city"
 	case "visit:source":
 		return "referrer_source"
-	case "visit:medium":
-		return "referrer_medium"
 	case "visit:referrer":
 		return "referrer"
 	case "visit:device":
@@ -996,7 +1023,7 @@ var sessionOnlyColumns = map[string]bool{
 	"entry_page": true, "exit_page": true,
 	"entry_page_hostname": true, "exit_page_hostname": true,
 	// visit: source/medium/referrer are stored in sessions, not events
-	"referrer_source": true, "referrer_medium": true, "referrer": true,
+	"referrer_source": true, "referrer": true,
 }
 
 func maybePrefix(col, tableType string) string {
@@ -1075,15 +1102,6 @@ func (qb *QueryBuilder) DimensionToColumn(dimension, tableType, purpose string, 
 			return sourceClause
 		}
 		return sourceClause + " as referrer_source"
-	case "visit:medium":
-		col := "referrer_medium"
-		if tableType == "events" {
-			if purpose == "group" {
-				return "sq." + col
-			}
-			return "sq." + col + " as " + col
-		}
-		return col
 	case "visit:referrer":
 		col := "referrer"
 		if tableType == "events" {

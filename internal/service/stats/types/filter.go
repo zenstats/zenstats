@@ -126,8 +126,11 @@ func ParseRawFiltersJSON(raw string) ([]*Filter, error) {
 	}
 
 	arr, ok := decoded.([]any)
-	if !ok || len(arr) == 0 {
-		return nil, errors.New("filters must be a non-empty array")
+	if !ok {
+		return nil, errors.New("filters must be an array")
+	}
+	if len(arr) == 0 {
+		return nil, nil
 	}
 
 	if op, ok := arr[0].(string); ok && (op == "and" || op == "or" || op == "not" || op == "has_done" || op == "has_not_done") {
