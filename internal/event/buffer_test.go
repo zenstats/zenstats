@@ -45,10 +45,81 @@ func TestEventSpoolOutcomes(t *testing.T) {
 			wb.Add(&models.Events{Name: "pageview", Collection: record})
 			wb.Shutdown()
 			s := m.Snapshot()
+			r := s.Recovery["events"]
+			if r.Stock.PendingRows != int(tc.spooled) || r.SinceStart.UnknownUnretainedRows != 1-tc.spooled || r.SinceStart.ConfirmedDroppedRows != 0 {
+				t.Fatal(r)
+			}
+			if tc.name == "unavailable" && r.Status != "unavailable" || tc.name == "disabled" && r.Status != "disabled" {
+				t.Fatal(r.Status)
+			}
 			if s.Counters["events_spooled"] != tc.spooled || s.Counters["events_spool_dropped"] != tc.dropped || len(s.Reasons) != 1 || s.Reasons[0].Reason != tc.reason {
 				t.Fatalf("counters=%v reasons=%v", s.Counters, s.Reasons)
 			}
 		})
+	}
+}
+
+func TestWriteBufferInvalidEventPreflight(t *testing.T) {
+	wb := NewWriteBuffer(t.Context(), 100, time.Hour)
+	wb.monitor = ingestion.NewMonitor()
+	batch := []*models.Events{{CountryCode: "US"}, {CountryCode: "USA"}}
+	if err := wb.writeBatch(batch, "test"); err == nil || err.Error() != "country_code exceeds FixedString(2)" {
+		t.Fatal("preflight did not run before repository access", err)
+	}
+	w := wb.monitor.Snapshot().Writers["events"]
+	if w.FailedAttempts != 0 || w.RetryAttempts != 0 {
+		t.Fatal("preflight counted as database retry", w)
+	}
+}
+
+func TestWriteBufferConcurrentStart(t *testing.T) {
+	oldPath, oldLimit := config.Conf.DataPath, config.Conf.SpoolMaxBytes
+	defer func() { config.Conf.DataPath, config.Conf.SpoolMaxBytes = oldPath, oldLimit }()
+	config.Conf.DataPath, config.Conf.SpoolMaxBytes = t.TempDir(), 1<<20
+	wb := NewWriteBuffer(t.Context(), 1, time.Hour)
+	wb.monitor = ingestion.NewMonitor()
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() { wb.Add(&models.Events{CountryCode: "bad"}) })
+	}
+	wg.Go(wb.Start)
+	wg.Wait()
+	wb.Shutdown()
+	wb.Add(&models.Events{})
+	s := wb.monitor.Snapshot()
+	r := s.Recovery["events"]
+	if r.Stock.IsolatedRows != 12 || r.SinceStart.ConfirmedDroppedRows != 1 || s.Writers["events"].LastFailureAt != nil || s.Writers["events"].InflightRows != 0 {
+		t.Fatal(r, s.Writers)
+	}
+}
+
+func TestRecoveryEventPreflight(t *testing.T) {
+	oldPath, oldLimit := config.Conf.DataPath, config.Conf.SpoolMaxBytes
+	defer func() { config.Conf.DataPath, config.Conf.SpoolMaxBytes = oldPath, oldLimit }()
+	for _, limit := range []int64{0, 2, 1 << 20} {
+		config.Conf.DataPath, config.Conf.SpoolMaxBytes = t.TempDir(), limit
+		wb := NewWriteBuffer(t.Context(), 100, time.Hour)
+		wb.monitor = ingestion.NewMonitor()
+		var records []*ingestion.Record
+		if err := wb.monitor.Accept(2, func(r []*ingestion.Record) error { records = r; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		wb.Start()
+		wb.Add(&models.Events{Collection: records[0], CountryCode: "US"})
+		wb.Add(&models.Events{Collection: records[1], CountryCode: "USA"})
+		wb.Shutdown()
+		s := wb.monitor.Snapshot()
+		r := s.Recovery["events"]
+		if s.Writers["events"].FailedAttempts != 0 || r.Stock.PendingRows != 0 || r.SinceStart.UnknownUnretainedRows != 0 || s.Counters["failed"] != 2 || len(s.Reasons) != 1 {
+			t.Fatal(r)
+		}
+		if limit > 2 {
+			if r.Stock.IsolatedRows != 2 || r.SinceStart.IsolatedRows != 2 || r.SinceStart.ConfirmedDroppedRows != 0 || s.Reasons[0].Reason != "preflight_isolated" {
+				t.Fatal(r)
+			}
+		} else if r.SinceStart.ConfirmedDroppedRows != 2 || r.Stock.IsolatedRows != 0 || s.Reasons[0].Reason != "preflight_dropped" {
+			t.Fatal(r)
+		}
 	}
 }
 

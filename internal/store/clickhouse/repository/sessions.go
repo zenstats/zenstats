@@ -30,6 +30,9 @@ func GetSessionsRepository() *Sessions {
 }
 
 func (s *Sessions) BatchInsert(ctx context.Context, sessions []*models.Sessions) error {
+	if err := validateBatch(sessions); err != nil {
+		return err
+	}
 	batchInsert, err := s.conn.PrepareBatch(ctx, `INSERT INTO sessions (
 		"start", timestamp, session_id, version, sign, is_bounce,
 		entry_page, exit_page, pageviews, events, duration,
@@ -47,10 +50,6 @@ func (s *Sessions) BatchInsert(ctx context.Context, sessions []*models.Sessions)
 	}
 	defer batchInsert.Abort()
 	for _, session := range sessions {
-		if session == nil || len(session.CountryCode) > 2 {
-			return fmt.Errorf("invalid session row: country_code must fit FixedString(2)")
-		}
-		slog.Debug("insert session", "session", session)
 		coordinates := []float64{session.Coordinates.Latitude, session.Coordinates.Longitude}
 
 		err = batchInsert.Append(
