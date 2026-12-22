@@ -31,6 +31,9 @@ func GetEventsRepository() *Events {
 }
 
 func (e *Events) BatchInsert(ctx context.Context, events []*models.Events) error {
+	if err := validateBatch(events); err != nil {
+		return err
+	}
 	batchInsert, err := e.conn.PrepareBatch(ctx, `INSERT INTO events (
 		timestamp, name, site_id, user_id, session_id,
 		url, hostname, pathname, referrer, referrer_source,
@@ -48,11 +51,6 @@ func (e *Events) BatchInsert(ctx context.Context, events []*models.Events) error
 	}
 	defer batchInsert.Abort()
 	for _, event := range events {
-		// clickhouse-go's FixedString appender panics for oversized strings.
-		if event == nil || len(event.CountryCode) > 2 {
-			return fmt.Errorf("invalid event row: country_code must fit FixedString(2)")
-		}
-		slog.Debug("insert event", "event", event)
 		coords := []any{event.Coordinates.Latitude, event.Coordinates.Longitude}
 
 		err = batchInsert.Append(

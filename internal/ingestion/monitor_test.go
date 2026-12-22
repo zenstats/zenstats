@@ -37,6 +37,58 @@ func TestEventLifecycleAndFailedAdmission(t *testing.T) {
 	}
 }
 
+func TestRecoveryHistory(t *testing.T) {
+	m := NewMonitor()
+	now := time.Now()
+	m.countLocked("failed", 3, now.Add(-10*time.Minute))
+	m.Count("persisted", 10)
+	m.QueueRows("events", 10)
+	m.StartWrite("events", 10)
+	m.FinishWrite("events", 10, 0, nil)
+	m.UpdateSpool("events", SpoolStock{}, 3)
+	m.UpdateSpool("sessions", SpoolStock{}, 5)
+	m.Unretained("sessions", 3, true)
+	m.Unretained("events", 2, false)
+	s := m.Snapshot()
+	if len(s.History) != 60 || s.History[49].Counters["failed"] != 3 || s.History[49].Counters["events_spool_recovered"] != 0 || s.History[59].Counters["events_spool_recovered"] != 3 || s.Counters["persisted"] != 10 || s.Writers["events"].WrittenRows != 10 {
+		t.Fatal("wrong recovery minute or direct count")
+	}
+	for _, minute := range s.History {
+		if _, ok := minute.Counters["events_spool_recovered"]; !ok {
+			t.Fatal("missing zero bucket")
+		}
+		if _, ok := minute.Counters["sessions_spool_recovered"]; ok {
+			t.Fatal("session rows leaked into events")
+		}
+	}
+	if s.Recovery["events"].SinceStart.ConfirmedDroppedRows != 2 || s.Recovery["sessions"].SinceStart.UnknownUnretainedRows != 3 {
+		t.Fatal(s.Recovery)
+	}
+}
+
+func TestRecoveryTransitions(t *testing.T) {
+	m := NewMonitor()
+	m.InitSpool("events", "enabled", SpoolStock{IsolatedBatches: 3, IsolatedRows: 12, UnreadableIsolatedBatches: 2})
+	m.UpdateSpool("events", SpoolStock{IsolatedBatches: 6, IsolatedRows: 2}, 0)
+	if got := m.Snapshot().Recovery["events"].SinceStart; got != (RecoveryTotals{IsolatedBatches: 3}) {
+		t.Fatal(got)
+	}
+	m.WriteAttempt("sessions", false, true)
+	m.WriteAttempt("events", false, true)
+	m.UpdateSpool("events", SpoolStock{}, 2)
+	s := m.Snapshot()
+	w := s.Writers["events"]
+	if w.LastSuccessAt == nil || w.LastSuccessAt.Before(*w.LastFailureAt) || w.WrittenRows != 0 || w.SucceededBatches != 0 || s.Writers["sessions"].LastSuccessAt != nil {
+		t.Fatal(s.Writers)
+	}
+	m.QueueRows("events", 1)
+	m.StartWrite("events", 1)
+	m.FinishFailed("events", 1, FailedWrite{Preflight: true, Started: time.Now()}, nil)
+	if got := m.Snapshot().Writers["events"]; !got.LastFailureAt.Equal(*w.LastFailureAt) || got.FailedAttempts != 1 || got.InflightRows != 0 {
+		t.Fatal(got)
+	}
+}
+
 func TestConcurrentCompletionAndSnapshots(t *testing.T) {
 	m := NewMonitor()
 	var wg sync.WaitGroup

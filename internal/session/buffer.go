@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"fmt"
 	"github.com/zenstats/zenstats/config"
-	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +23,7 @@ type pendingState struct {
 
 type WriteBuffer struct {
 	spool         *repository.Spool[models.Sessions]
+	started       bool
 	mu            sync.Mutex
 	wg            sync.WaitGroup
 	batchSize     int
@@ -80,12 +80,14 @@ func (wb *WriteBuffer) Add(session *models.Sessions) error {
 func (wb *WriteBuffer) AddMany(sessions ...*models.Sessions) error {
 	// Shutdown 后拒绝新 session，避免 wg.Add 与 wg.Wait 竞态导致 panic
 	if atomic.LoadInt32(&wb.closed) == 1 {
+		wb.monitor.Unretained("sessions", len(sessions), false)
 		return fmt.Errorf("session buffer closed")
 	}
 
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 	if atomic.LoadInt32(&wb.closed) == 1 {
+		wb.monitor.Unretained("sessions", len(sessions), false)
 		return fmt.Errorf("session buffer closed")
 	}
 	// (+v, -v, +v2) within the unsent queue is equivalent to (+v2).
@@ -106,6 +108,7 @@ func (wb *WriteBuffer) AddMany(sessions ...*models.Sessions) error {
 		}
 	}
 	if len(wb.buffer)+len(sessions) > wb.maxBufferSize {
+		wb.monitor.Unretained("sessions", len(sessions), false)
 		return fmt.Errorf("session buffer full")
 	}
 	for i, row := range sessions {
@@ -123,7 +126,7 @@ func (wb *WriteBuffer) AddMany(sessions ...*models.Sessions) error {
 	wb.buffer = append(wb.buffer, sessions...)
 	wb.monitor.QueueRows("sessions", len(sessions))
 	shouldFlush := len(wb.buffer) >= wb.batchSize
-	if shouldFlush {
+	if shouldFlush && wb.started {
 		// 独立 goroutine 写入，不阻塞调用方（session manager 的 balancer worker）；
 		// 并发数受 flushSem 限制，达到上限则跳过，交由 flushWorker 定时器兜底。
 		select {
@@ -160,23 +163,15 @@ func (wb *WriteBuffer) flushAndWrite() {
 	wb.buffer = wb.buffer[:len(wb.buffer)-n]
 	wb.head += uint64(n)
 	wb.monitor.StartWrite("sessions", n)
+	healthy, rejected, reason := wb.partition(*batch)
 	wb.mu.Unlock()
 
-	started := time.Now()
-	token := rand.Text()
-	err := wb.writeBatch(*batch, token)
-	if err != nil {
-		if config.Conf.SpoolMaxBytes/2 <= 0 {
-			slog.Error("ClickHouse write failed", "table", "sessions", "dropped_count", n, "error", err)
-		} else if saveErr := wb.spool.Save(token, *batch); saveErr != nil {
-			wb.monitor.Count("sessions_spool_dropped", n)
-			slog.Error("ClickHouse write and recovery storage failed", "table", "sessions", "dropped_count", n, "error", err, "storage_error", saveErr)
-		} else {
-			wb.monitor.Count("sessions_spooled", n)
-			slog.Error("ClickHouse write failed; batch queued on disk", "table", "sessions", "rows", n, "error", err)
-		}
+	if len(healthy) > 0 {
+		wb.flushGroup(healthy, nil)
 	}
-	wb.monitor.FinishWrite("sessions", n, time.Since(started), err)
+	if len(rejected) > 0 {
+		wb.flushGroup(rejected, reason)
+	}
 
 	wb.mu.Lock()
 	wb.forgetBatch(*batch)
@@ -184,6 +179,51 @@ func (wb *WriteBuffer) flushAndWrite() {
 	clear(*batch)
 	*batch = (*batch)[:0]
 	wb.batchPool.Put(batch)
+}
+
+// Called in dequeue order before allocating any token. Never split a
+// cancellation from its replacement or repartition an attempted batch.
+func (wb *WriteBuffer) partition(rows []*models.Sessions) (healthy, rejected []*models.Sessions, reason error) {
+	for i := 0; i < len(rows); {
+		end := i + 1
+		if rows[i].Sign == -1 && end < len(rows) && rows[end].Sign == 1 {
+			end++
+		}
+		group := rows[i:end]
+		if err := wb.spool.CheckBatch(group); err != nil {
+			if reason == nil {
+				healthy = make([]*models.Sessions, i, len(rows))
+				copy(healthy, rows[:i])
+				reason = err
+			}
+			rejected = append(rejected, group...)
+		} else if reason != nil {
+			healthy = append(healthy, group...)
+		}
+		i = end
+	}
+	if reason == nil {
+		healthy = rows
+	}
+	return
+}
+
+func (wb *WriteBuffer) flushGroup(rows []*models.Sessions, err error) {
+	started := time.Now()
+	token := rand.Text()
+	rejected := err != nil
+	if !rejected {
+		err = wb.writeBatch(rows, token)
+	}
+	n := len(rows)
+	if err != nil {
+		f := ingestion.FailedWrite{Started: started, Preflight: rejected}
+		if saveErr := wb.spool.RetainFailure(token, rows, f); saveErr != nil {
+			wb.monitor.FinishFailed("sessions", n, f, nil)
+		}
+	} else {
+		wb.monitor.FinishWrite("sessions", n, time.Since(started), nil)
+	}
 }
 
 // Called under mu. A newer version may already be queued or in flight.
@@ -218,12 +258,18 @@ func (wb *WriteBuffer) FindPendingAt(userID, siteID uint64, timestamp time.Time)
 }
 
 func (wb *WriteBuffer) Start() {
-	var err error
-	wb.spool, err = repository.OpenSpool[models.Sessions](config.Conf.DataPath, "sessions", config.Conf.SpoolMaxBytes/2)
-	if err != nil {
-		slog.Error("recovery storage unavailable", "table", "sessions", "error", err)
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	if wb.started || atomic.LoadInt32(&wb.closed) != 0 {
+		return
 	}
-	if wb.spool != nil {
+	wb.started = true
+	// OpenMonitoredSpool reports initialization failure through the monitor.
+	wb.spool, _ = repository.OpenMonitoredSpool[models.Sessions](config.Conf.DataPath, "sessions", config.Conf.SpoolMaxBytes/2, wb.monitor)
+	if wb.spool == nil {
+		// Keep version protection even without writable recovery storage.
+		wb.spool = new(repository.Spool[models.Sessions])
+	} else {
 		wb.wg.Add(1)
 		go func() {
 			defer wb.wg.Done()
@@ -249,6 +295,7 @@ func (wb *WriteBuffer) flushWorker() {
 	for {
 		select {
 		case <-ticker.C:
+			wb.monitor.CheckSpoolAlerts("sessions")
 			wb.drain()
 
 		case <-wb.shutdownChan:

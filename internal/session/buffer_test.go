@@ -3,9 +3,12 @@ package session
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/zenstats/zenstats/config"
 	"github.com/zenstats/zenstats/internal/ingestion"
 	"github.com/zenstats/zenstats/internal/store/clickhouse/models"
 	"github.com/zenstats/zenstats/internal/store/clickhouse/repository"
@@ -39,6 +42,105 @@ func TestSessionBufferAdmitsAndFlushesCancellationPairsTogether(t *testing.T) {
 	w := m.Snapshot().Writers["sessions"]
 	if w.FailedRows != 3 || w.FailedBatches != 1 || w.QueuedRows != 0 || w.InflightRows != 0 {
 		t.Fatalf("cancellation pair split across batches or incorrect row accounting: %+v", w)
+	}
+}
+
+func TestSessionBufferPartitionsBeforeToken(t *testing.T) {
+	oldPath, oldLimit := config.Conf.DataPath, config.Conf.SpoolMaxBytes
+	defer func() { config.Conf.DataPath, config.Conf.SpoolMaxBytes = oldPath, oldLimit }()
+	for _, mode := range []string{"disabled", "unavailable", "enabled"} {
+		t.Run(mode, func(t *testing.T) {
+			config.Conf.DataPath, config.Conf.SpoolMaxBytes = t.TempDir(), 1<<20
+			switch mode {
+			case "disabled":
+				config.Conf.SpoolMaxBytes = 0
+			case "unavailable":
+				config.Conf.DataPath = filepath.Join(config.Conf.DataPath, "file")
+				if err := os.WriteFile(config.Conf.DataPath, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wb := NewWriteBuffer(t.Context(), 100, time.Hour)
+			wb.Start()
+			defer wb.Shutdown()
+			bad := &models.Sessions{Sign: 1, SessionId: 10, Version: 1, CountryCode: "USA"}
+			good := &models.Sessions{Sign: 1, SessionId: 20, Version: 1}
+			h, b, err := wb.partition([]*models.Sessions{bad, good})
+			if err == nil || len(h) != 1 || h[0] != good || len(b) != 1 || b[0] != bad {
+				t.Fatal("mixed batch poisoned healthy state")
+			}
+			for v := uint64(1); v <= 5; v++ {
+				rows := []*models.Sessions{{Sign: -1, SessionId: 20, Version: v}, {Sign: 1, SessionId: 20, Version: v + 1}, {Sign: -1, SessionId: 10, Version: v}, {Sign: 1, SessionId: 10, Version: v + 1}}
+				h, b, err = wb.partition(rows)
+				if err == nil || len(h) != 2 || len(b) != 2 || h[0] != rows[0] || h[1] != rows[1] || b[0] != rows[2] || b[1] != rows[3] {
+					t.Fatal("split pair or transitive contamination")
+				}
+			}
+		})
+	}
+}
+
+func TestSessionBufferShutdownPreservesBlockedUpdate(t *testing.T) {
+	oldPath, oldLimit := config.Conf.DataPath, config.Conf.SpoolMaxBytes
+	defer func() { config.Conf.DataPath, config.Conf.SpoolMaxBytes = oldPath, oldLimit }()
+	config.Conf.DataPath, config.Conf.SpoolMaxBytes = t.TempDir(), 32768
+	wb := NewWriteBuffer(t.Context(), 100, time.Hour)
+	wb.monitor = ingestion.NewMonitor()
+	wb.Start()
+	if err := wb.Add(&models.Sessions{Sign: 1, Version: 1, CountryCode: "USA", URL: strings.Repeat("x", 32768)}); err != nil {
+		t.Fatal(err)
+	}
+	wb.flushAndWrite()
+	if err := wb.AddMany(&models.Sessions{Sign: -1, Version: 1}, &models.Sessions{Sign: 1, Version: 2}); err != nil {
+		t.Fatal(err)
+	}
+	wb.Shutdown()
+	s := wb.monitor.Snapshot()
+	r := s.Recovery["sessions"]
+	if r.Stock.IsolatedRows != 2 || r.Stock.PendingRows != 0 || r.SinceStart.IsolatedRows != 2 || r.SinceStart.ConfirmedDroppedRows != 1 || r.SinceStart.UnknownUnretainedRows != 0 {
+		t.Fatal(r)
+	}
+	w := s.Writers["sessions"]
+	if s.Counters["sessions_spool_dropped"] != 1 || s.Counters["sessions_spooled"] != 2 || w.FailedRows != 3 || w.FailedAttempts != 0 || w.RetryAttempts != 0 || w.InflightRows != 0 || w.QueuedRows != 0 {
+		t.Fatal("incorrect preflight accounting", w)
+	}
+	reopened, err := repository.OpenSpool[models.Sessions](config.Conf.DataPath, "sessions", 16384)
+	if err != nil || reopened.CheckBatch([]*models.Sessions{{Sign: -1, Version: 2}}) == nil {
+		t.Fatal("shutdown lost dependency", err)
+	}
+}
+
+func TestRecoverySessionRows(t *testing.T) {
+	oldPath, oldLimit := config.Conf.DataPath, config.Conf.SpoolMaxBytes
+	defer func() { config.Conf.DataPath, config.Conf.SpoolMaxBytes = oldPath, oldLimit }()
+	for _, limit := range []int64{0, 2, 1 << 20} {
+		config.Conf.DataPath, config.Conf.SpoolMaxBytes = t.TempDir(), limit
+		wb := NewWriteBuffer(t.Context(), 100, time.Hour)
+		wb.monitor = ingestion.NewMonitor()
+		wb.Start()
+		if err := wb.Add(&models.Sessions{Sign: 1, Version: 1}); err != nil {
+			t.Fatal(err)
+		}
+		wb.flushAndWrite()
+		if err := wb.AddMany(&models.Sessions{Sign: -1, Version: 1}, &models.Sessions{Sign: 1, Version: 2}); err != nil {
+			t.Fatal(err)
+		}
+		wb.Shutdown()
+		if err := wb.Add(&models.Sessions{Sign: 1}); err == nil {
+			t.Fatal("closed")
+		}
+		s := wb.monitor.Snapshot()
+		r := s.Recovery["sessions"]
+		if r.SinceStart.ConfirmedDroppedRows != 1 || s.Recovery["events"].SinceStart != (ingestion.RecoveryTotals{}) {
+			t.Fatal(s.Recovery)
+		}
+		if limit > 2 {
+			if r.Stock.PendingRows != 3 || r.Stock.PendingBatches != 2 || r.SinceStart.UnknownUnretainedRows != 0 {
+				t.Fatal(r)
+			}
+		} else if r.Stock.PendingRows != 0 || r.SinceStart.UnknownUnretainedRows != 3 {
+			t.Fatal(r)
+		}
 	}
 }
 

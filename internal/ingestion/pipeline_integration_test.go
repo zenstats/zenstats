@@ -154,7 +154,7 @@ func TestCollectionQualityPipelineIntegration(t *testing.T) {
 			t.Fatalf("writer accounting: %+v", s.Writers)
 		}
 	})
-	t.Run("bad event row fails the whole batch and counts retries once", func(t *testing.T) {
+	t.Run("bad event row fails the whole batch before any database attempt", func(t *testing.T) {
 		wb := event.NewWriteBuffer(ctx, 100, time.Hour)
 		wb.Start()
 		var records []*ingestion.Record
@@ -169,7 +169,7 @@ func TestCollectionQualityPipelineIntegration(t *testing.T) {
 		if err := conn.QueryRow(ctx, "SELECT count() FROM events WHERE site_id = ?", site.ID).Scan(&count); err != nil {
 			t.Fatal(err)
 		}
-		if count != 1 || s.Counters["persisted"] != 1 || s.Counters["failed"] != 2 || s.Pending.Events != 0 || w.FailedRows != 2 || w.FailedAttempts != 5 || w.RetryAttempts != 4 || w.FailedBatches != 1 || w.QueuedRows != 0 || w.InflightRows != 0 {
+		if count != 1 || s.Counters["persisted"] != 1 || s.Counters["failed"] != 2 || s.Pending.Events != 0 || w.FailedRows != 2 || w.FailedAttempts != 0 || w.RetryAttempts != 0 || w.FailedBatches != 1 || w.QueuedRows != 0 || w.InflightRows != 0 {
 			t.Fatalf("partial success or retry overcount: database=%d counters=%+v writer=%+v", count, s.Counters, w)
 		}
 	})
@@ -189,7 +189,7 @@ func TestCollectionQualityPipelineIntegration(t *testing.T) {
 		if err := conn.QueryRow(ctx, "SELECT count() FROM sessions WHERE site_id = ? AND session_id = 999", site.ID).Scan(&count); err != nil {
 			t.Fatal(err)
 		}
-		if count != 0 || w.FailedRows != 2 || w.FailedAttempts != 3 || w.RetryAttempts != 2 || w.FailedBatches != 1 || w.QueuedRows != 0 || w.InflightRows != 0 {
+		if count != 0 || w.FailedRows != 2 || w.FailedAttempts != 0 || w.RetryAttempts != 0 || w.FailedBatches != 1 || w.QueuedRows != 0 || w.InflightRows != 0 {
 			t.Fatalf("partial session pair or bad metrics: count=%d writer=%+v", count, w)
 		}
 	})

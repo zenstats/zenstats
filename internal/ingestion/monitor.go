@@ -12,7 +12,7 @@ import (
 
 const HistoryMinutes = 60
 
-var counterNames = []string{"requests", "invalid_requests", "received", "accepted", "filtered", "rejected", "buffered", "persisted", "failed"}
+var counterNames = []string{"requests", "invalid_requests", "received", "accepted", "filtered", "rejected", "buffered", "persisted", "failed", "events_spool_recovered", "events_spooled", "events_spool_dropped"}
 
 var Default = NewMonitor()
 
@@ -53,14 +53,16 @@ type Pending struct {
 }
 
 type Snapshot struct {
-	InstanceID string                 `json:"instance_id"`
-	StartedAt  time.Time              `json:"started_at"`
-	Timestamp  time.Time              `json:"timestamp"`
-	Counters   Counters               `json:"counters"`
-	Pending    Pending                `json:"pending"`
-	Reasons    []Reason               `json:"reasons"`
-	Writers    map[string]WriterStats `json:"writers"`
-	History    []Minute               `json:"history"`
+	SpoolHealth map[string]SpoolHealth `json:"spool_health"`
+	InstanceID  string                 `json:"instance_id"`
+	StartedAt   time.Time              `json:"started_at"`
+	Timestamp   time.Time              `json:"timestamp"`
+	Counters    Counters               `json:"counters"`
+	Pending     Pending                `json:"pending"`
+	Reasons     []Reason               `json:"reasons"`
+	Writers     map[string]WriterStats `json:"writers"`
+	Recovery    map[string]Recovery    `json:"recovery"`
+	History     []Minute               `json:"history"`
 }
 
 type pendingEvent struct {
@@ -69,6 +71,7 @@ type pendingEvent struct {
 }
 
 type Monitor struct {
+	signals    map[string]*spoolSignals
 	mu         sync.Mutex
 	instanceID string
 	startedAt  time.Time
@@ -77,6 +80,7 @@ type Monitor struct {
 	reasons    map[[3]string]uint64
 	pending    map[uint64]pendingEvent
 	writers    map[string]*WriterStats
+	recovery   map[string]*Recovery
 	history    [HistoryMinutes]Minute
 }
 
@@ -89,8 +93,10 @@ type Record struct {
 
 func NewMonitor() *Monitor {
 	return &Monitor{instanceID: uuid.NewString(), startedAt: time.Now().UTC(),
+		signals:  map[string]*spoolSignals{"events": {}, "sessions": {}},
 		counters: emptyCounters(), reasons: make(map[[3]string]uint64), pending: make(map[uint64]pendingEvent),
-		writers: map[string]*WriterStats{"events": {}, "sessions": {}}}
+		recovery: map[string]*Recovery{"events": {Status: "disabled"}, "sessions": {Status: "disabled"}},
+		writers:  map[string]*WriterStats{"events": {}, "sessions": {}}}
 }
 
 func emptyCounters() Counters {
@@ -111,6 +117,11 @@ func cloneCounters(c Counters) Counters {
 
 func (m *Monitor) countLocked(name string, n uint64, now time.Time) {
 	m.counters[name] += n
+	// Only event flows belong in minute buckets, not session rows or retries.
+	switch name {
+	case "sessions_spooled", "sessions_spool_recovered", "sessions_spool_dropped", "sessions_spool_retry_failed", "session_updates_coalesced", "events_spool_retry_failed":
+		return
+	}
 	minute := now.UTC().Truncate(time.Minute)
 	i := minute.Unix() / 60 % HistoryMinutes
 	if !m.history[i].Timestamp.Equal(minute) {
@@ -184,9 +195,20 @@ func (r *Record) Finish(outcome, reason string) {
 	m := r.monitor
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	r.finishLocked(outcome, reason)
+}
+
+func (r *Record) finishLocked(outcome, reason string) {
+	m := r.monitor
 	if pending, ok := m.pending[r.id]; ok {
 		delete(m.pending, r.id)
 		m.countLocked(outcome, 1, time.Now())
+		if outcome == "failed" {
+			switch reason {
+			case "processing_panic", "worker_unavailable", "site_lookup_failed", "session_processing_failed", "buffer_closed", "buffer_full":
+				m.unretainedLocked("events", 1, false)
+			}
+		}
 		if reason != "" {
 			m.reasons[[3]string{pending.stage, outcome, reason}]++
 		}
@@ -224,14 +246,20 @@ func (m *Monitor) WriteAttempt(table string, retry, failed bool) {
 func (m *Monitor) FinishWrite(table string, n int, duration time.Duration, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.finishWriteLocked(table, n, duration, err != nil, false)
+}
+
+func (m *Monitor) finishWriteLocked(table string, n int, duration time.Duration, failed, preflight bool) {
 	w := m.writers[table]
 	w.InflightRows -= int64(n)
 	w.LastDurationMS = float64(duration.Microseconds()) / 1000
 	now := time.Now().UTC()
-	if err != nil {
+	if failed {
 		w.FailedRows += uint64(n)
 		w.FailedBatches++
-		w.LastFailureAt = &now
+		if !preflight {
+			w.LastFailureAt = &now
+		}
 	} else {
 		w.WrittenRows += uint64(n)
 		w.SucceededBatches++
@@ -265,6 +293,12 @@ func (m *Monitor) snapshotAt(now time.Time) Snapshot {
 		}
 		return a.Stage+a.Outcome+a.Reason < b.Stage+b.Outcome+b.Reason
 	})
+	s.Recovery = make(map[string]Recovery, len(m.recovery))
+	s.SpoolHealth = make(map[string]SpoolHealth, len(m.signals))
+	for table, r := range m.recovery {
+		s.Recovery[table] = *r
+		s.SpoolHealth[table] = m.healthLocked(table, now)
+	}
 	for table, writer := range m.writers {
 		copy := *writer
 		if writer.LastSuccessAt != nil {

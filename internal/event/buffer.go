@@ -17,6 +17,7 @@ import (
 )
 
 type WriteBuffer struct {
+	started       bool
 	spool         *repository.Spool[models.Events]
 	mu            sync.Mutex
 	wg            sync.WaitGroup
@@ -89,39 +90,43 @@ func NewWriteBuffer(ctx context.Context, batchSize int, flushInterval time.Durat
 	return wb
 }
 
+func (wb *WriteBuffer) drop(event *models.Events, reason string) {
+	if event.Collection == nil {
+		wb.monitor.Unretained("events", 1, false)
+		return
+	}
+	event.Collection.Finish("failed", reason)
+}
+
 func (wb *WriteBuffer) Add(event *models.Events) {
 	// Reject new events after Shutdown() is called to prevent wg.Add races.
 	if atomic.LoadInt32(&wb.closed) == 1 {
-		event.Collection.Finish("failed", "buffer_closed")
+		wb.drop(event, "buffer_closed")
 		return
 	}
 
 	wb.mu.Lock()
 	if atomic.LoadInt32(&wb.closed) == 1 {
 		wb.mu.Unlock()
-		event.Collection.Finish("failed", "buffer_closed")
+		wb.drop(event, "buffer_closed")
 		return
 	}
 	if len(wb.buffer) >= wb.maxBufferSize {
 		wb.mu.Unlock()
-		event.Collection.Finish("failed", "buffer_full")
+		wb.drop(event, "buffer_full")
 		// 缓冲达到上限（通常是下游 ClickHouse 长时间不可用）：丢弃并计数，避免无界增长导致 OOM。
-		n := atomic.AddInt64(&wb.dropped, 1)
-		if n%1000 == 1 {
-			slog.Error("event write buffer full, dropping events", "dropped_total", n, "max_buffer", wb.maxBufferSize)
-		}
+		atomic.AddInt64(&wb.dropped, 1)
 		return
 	}
 	wb.buffer = append(wb.buffer, event)
 	event.Collection.Stage("buffered")
 	wb.monitor.QueueRows("events", 1)
-	shouldFlush := len(wb.buffer) >= int(atomic.LoadInt32(&wb.batchSize))
+	shouldFlush := wb.started && len(wb.buffer) >= int(atomic.LoadInt32(&wb.batchSize))
 	wb.mu.Unlock()
 
 	if atomic.AddInt64(&wb.eventCounter, 1)%1000 == 0 {
 		go wb.adjustBatchSize()
 	}
-	slog.Debug("add event to buffer", "event", event)
 	if shouldFlush {
 		wb.spawnFlush()
 	}
@@ -172,24 +177,17 @@ func (wb *WriteBuffer) flushAndWrite() {
 	started := time.Now()
 	token := rand.Text()
 	err := wb.writeBatch(*batch, token)
-	failureReason := "write_failed"
 	if err != nil {
-		if config.Conf.SpoolMaxBytes/2 <= 0 {
-			slog.Error("ClickHouse write failed", "table", "events", "dropped_count", n, "error", err)
-		} else if saveErr := wb.spool.Save(token, *batch); saveErr != nil {
-			wb.monitor.Count("events_spool_dropped", n)
-			slog.Error("ClickHouse write and recovery storage failed", "table", "events", "dropped_count", n, "error", err, "storage_error", saveErr)
-		} else {
-			failureReason = "spooled_for_retry"
-			wb.monitor.Count("events_spooled", n)
-			slog.Error("ClickHouse write failed; batch queued on disk", "table", "events", "rows", n, "error", err)
+		f := ingestion.FailedWrite{Started: started, Preflight: wb.spool.CheckBatch(*batch) != nil, Records: make([]*ingestion.Record, n)}
+		for i, event := range *batch {
+			f.Records[i] = event.Collection
 		}
-	}
-	wb.monitor.FinishWrite("events", n, time.Since(started), err)
-	for _, event := range *batch {
-		if err != nil {
-			event.Collection.Finish("failed", failureReason)
-		} else {
+		if saveErr := wb.spool.RetainFailure(token, *batch, f); saveErr != nil {
+			wb.monitor.FinishFailed("events", n, f, nil)
+		}
+	} else {
+		wb.monitor.FinishWrite("events", n, time.Since(started), nil)
+		for _, event := range *batch {
 			event.Collection.Finish("persisted", "")
 		}
 	}
@@ -199,11 +197,14 @@ func (wb *WriteBuffer) flushAndWrite() {
 }
 
 func (wb *WriteBuffer) Start() {
-	var err error
-	wb.spool, err = repository.OpenSpool[models.Events](config.Conf.DataPath, "events", config.Conf.SpoolMaxBytes/2)
-	if err != nil {
-		slog.Error("recovery storage unavailable", "table", "events", "error", err)
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	if wb.started || atomic.LoadInt32(&wb.closed) != 0 {
+		return
 	}
+	wb.started = true
+	// OpenMonitoredSpool reports initialization failure through the monitor.
+	wb.spool, _ = repository.OpenMonitoredSpool[models.Events](config.Conf.DataPath, "events", config.Conf.SpoolMaxBytes/2, wb.monitor)
 	if wb.spool != nil {
 		wb.wg.Add(1)
 		go func() {
@@ -230,6 +231,7 @@ func (wb *WriteBuffer) flushWorker() {
 	for {
 		select {
 		case <-ticker.C:
+			wb.monitor.CheckSpoolAlerts("events")
 			wb.drain()
 
 		case <-wb.shutdownChan:
@@ -256,6 +258,9 @@ func (wb *WriteBuffer) drain() {
 }
 
 func (wb *WriteBuffer) writeBatch(batch []*models.Events, token string) error {
+	if err := wb.spool.CheckBatch(batch); err != nil {
+		return err
+	}
 	repo := repository.GetEventsRepository()
 	if repo == nil {
 		return fmt.Errorf("events repository not initialized")
@@ -278,7 +283,6 @@ func (wb *WriteBuffer) writeBatch(batch []*models.Events, token string) error {
 			wb.recordWriteTime(time.Since(startTime))
 			return nil
 		}
-		slog.Debug("failed to flush batch, retrying...", "retry", i+1, "error", err)
 		if i == retries-1 {
 			break
 		}
